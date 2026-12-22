@@ -17,6 +17,12 @@ import (
 	"github.com/AryaMajumder38/kedon-agent/internal/tools"
 )
 
+// ManagerAgentWorkflowID is the deterministic workflow ID for a factory's
+// persistent, always-on CompanyManagerAgent entity actor.
+func ManagerAgentWorkflowID(tenantID string) string {
+	return "agent:" + tenantID + ":manager:entity"
+}
+
 // AgentGoalEvent feeds a new goal or WhatsApp reply into a persistent entity agent.
 type AgentGoalEvent struct {
 	Goal       string `json:"goal"`

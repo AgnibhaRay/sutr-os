@@ -583,19 +583,20 @@ $('ask-form').addEventListener('submit', async e => {
     return;
   }
   box.replaceChildren(
-    h('p', { class: 'ask-ans' }, j.answer),
+    h('p', { class: 'ask-ans' }, j.final_answer || j.answer || `Agent session ${j.workflow_id} (${j.status})`),
     j.handoffs?.length ? h('div', { class: 'handoffs' }, j.handoffs.map(x => h('div', { class: 'ho' },
       h('span', { class: 'route' }, `${x.from} → ${x.to} [${x.topic}]`), x.body))) : null,
+    j.delegations?.length ? h('div', { class: 'handoffs' }, j.delegations.map(d => h('div', { class: 'ho' },
+      h('span', { class: 'route' }, 'delegated child agent'), d))) : null,
     j.highlights?.length ? h('ul', { class: 'ask-hi' }, j.highlights.map(x => h('li', {}, x))) : null,
     h('div', { class: 'ask-meta mono' },
-      h('span', {}, 'mode: ', h('b', {}, j.mode)),
-      h('span', {}, 'harness: ', h('b', {}, j.harness)),
-      h('span', {}, 'directive: ', h('b', {}, j.directive)),
-      j.actions_taken?.length ? h('span', {}, 'actions: [', j.actions_taken.join(', '), ']') : null,
-      h('span', {}, 'tools allowed: [', (j.tools_allowed || []).join(', '), ']'),
+      j.agent_name ? h('span', {}, 'agent: ', h('b', {}, j.agent_name)) : null,
+      j.status ? h('span', {}, 'status: ', h('b', {}, j.status)) : null,
+      j.turns != null ? h('span', {}, `turns: ${j.turns}`) : null,
+      j.writes_executed != null ? h('span', {}, `writes: ${j.writes_executed}`) : null,
+      j.tools_executed?.length ? h('span', {}, 'tools: [', j.tools_executed.join(', '), ']') : null,
       j.blocked_tools?.length ? h('span', { class: 'blk' }, 'blocked: [', j.blocked_tools.join(', '), ']') : null,
-      h('span', {}, j.verified ? 'verified: ✓' : 'unverified'),
-      h('span', {}, `${j.latency_ms}ms · ${j.source}`)
+      j.workflow_id ? h('span', {}, 'wf: ', j.workflow_id) : null
     )
   );
   refresh();

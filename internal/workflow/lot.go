@@ -12,6 +12,7 @@ import (
 	"github.com/AryaMajumder38/kedon-agent/internal/activities"
 	"github.com/AryaMajumder38/kedon-agent/internal/agent"
 	"github.com/AryaMajumder38/kedon-agent/internal/domain"
+	"github.com/AryaMajumder38/kedon-agent/internal/policy"
 )
 
 // LotInput starts a Work-order agent for one lot.
@@ -236,11 +237,48 @@ wait:
 					Key:    fmt.Sprintf("lot-delayed:%s:%d", l.LotID, lateRound),
 				})
 			}
-			// Safe deployment gate: workflows started before v1 skip the Triage Agent
-			// during replay so in-flight orders never hit NonDeterministicError.
+			// Agent-first autonomous recovery (v3): invoke ProductionOpsAgent to inspect
+			// lot balance, karigar capacity/rework, and memories — if it autonomously
+			// reassigns or splits the lot within policy (WritesExecuted > 0), keep
+			// running with ZERO human interruption!
 			question := fmt.Sprintf("Lot %s (%s, %s) is still late after %d reminders: %s of %s back. Give 2 more days, or close it short?",
 				l.LotCode, l.KarigarName, s.Name, totalChases, domain.FormatUnits(st.Returned+st.Rejected, s.Unit), domain.FormatUnits(st.Issued, s.Unit))
 			var triageCtx any
+			recoveredAutonomously := false
+			if workflow.GetVersion(ctx, "lot-autonomous-ops-v3", workflow.DefaultVersion, 1) >= 1 {
+				opsCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+					WorkflowID: fmt.Sprintf("agent:%s:ops:late:%s:%d", in.TenantID, l.LotID, lateRound),
+				})
+				var opsRes AgentMissionResult
+				opsErr := workflow.ExecuteChildWorkflow(opsCtx, AutonomousAgentWorkflow, AgentMissionInput{
+					TenantID:  in.TenantID,
+					AgentName: domain.AgentOps,
+					Goal: fmt.Sprintf("Lot %s (%s stage, role=%s) with %s is overdue after %d reminders (%s returned of %s issued). Call get_lot, list_karigars(role=%q), and recall_memories. If a healthy backup karigar within rework cap is available, autonomously reassign_lot_cas or split_lot_cas; otherwise explain why owner intervention is required.",
+						l.LotCode, s.Name, s.Role, l.KarigarName, totalChases,
+						domain.FormatUnits(st.Returned+st.Rejected, s.Unit), domain.FormatUnits(st.Issued, s.Unit), s.Role),
+					SenderRole: "system",
+					ThreadID:   "lot:" + l.LotCode,
+					TaintLevel: policy.TaintTrusted,
+				}).Get(ctx, &opsRes)
+				if opsErr == nil && opsRes.Status == "COMPLETED" {
+					triageCtx = opsRes
+					if opsRes.WritesExecuted > 0 {
+						recoveredAutonomously = true
+						chasesThisRound = 0
+						deadline = workflow.Now(ctx).Add(p.Days(2))
+						st.add(ctx, domain.AgentOps, "Autonomous recovery executed (%d writes): %s", opsRes.WritesExecuted, opsRes.FinalAnswer)
+						note(ctx, in.TenantID, in.OrderID, domain.AgentOps, "autonomous_recovery",
+							fmt.Sprintf("ProductionOpsAgent recovered late lot %s autonomously: %s", l.LotCode, opsRes.FinalAnswer),
+							fmt.Sprintf("ops-recover:%s:%d", l.LotID, lateRound))
+					} else if opsRes.FinalAnswer != "" {
+						question = fmt.Sprintf("%s [ProductionOpsAgent analysis: %s]", question, opsRes.FinalAnswer)
+					}
+				}
+			}
+			if recoveredAutonomously {
+				continue wait
+			}
+			// Safe deployment gate: v1 Triage fallback when Ops agent could not auto-recover.
 			if workflow.GetVersion(ctx, "lot-exception-triage", workflow.DefaultVersion, 1) >= 1 {
 				var prop agent.TriageProposal
 				if err := workflow.ExecuteActivity(withLLMOptions(ctx, in.TenantID), acts.TriageLateLot, activities.TriageInput{

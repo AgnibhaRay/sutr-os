@@ -93,12 +93,30 @@ func FactorySupervisorWorkflow(ctx workflow.Context, st SupervisorState) error {
 				TenantID:  st.TenantID,
 				ThreadID:  threadID,
 				FromAgent: domain.AgentSupervisor,
-				ToAgent:   domain.AgentPurchase,
+				ToAgent:   domain.AgentProcurement,
 				Topic:     "low_stock",
-				Body:      fmt.Sprintf("Low stock on %s (%s). Raise autonomous PO for %.0f m immediately.", sku, detail, meters),
+				Body:      fmt.Sprintf("Low stock on %s (%s). Inspect open POs & orders and raise an appropriate replenishment PO.", sku, detail),
 				Payload:   map[string]any{"sku": sku, "meters": meters, "key": key},
 				DedupeKey: "mgr-low-stock:" + key,
 			})
+			if workflow.GetVersion(ctx, "supervisor-autonomous-agents-v3", workflow.DefaultVersion, 1) >= 1 {
+				agentWFID := "agent:" + st.TenantID + ":procurement:" + key
+				cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+					WorkflowID:        agentWFID,
+					ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
+				})
+				f := workflow.ExecuteChildWorkflow(cctx, AutonomousAgentWorkflow, AgentMissionInput{
+					TenantID:   st.TenantID,
+					AgentName:  domain.AgentProcurement,
+					Goal:       fmt.Sprintf("Low stock alert on SKU %s (%s). Inspect warehouse stock, open POs (avoid duplicates), and raise an in-policy PO sized for demand (~%.0f m).", sku, detail, meters),
+					SenderRole: "system",
+					ThreadID:   threadID,
+					TaintLevel: policy.TaintTrusted,
+				})
+				_ = f.GetChildWorkflowExecution().Get(ctx, nil)
+				summary = fmt.Sprintf("Dispatched autonomous ProcurementAgent %s for %s", agentWFID, sku)
+				break
+			}
 			var policy domain.Policy
 			if err := workflow.ExecuteActivity(ctx, acts.GetTenantPolicy, st.TenantID).Get(ctx, &policy); err != nil {
 				return err
@@ -118,8 +136,6 @@ func FactorySupervisorWorkflow(ctx workflow.Context, st SupervisorState) error {
 				IdempotencyKey: poWorkflowID,
 				Policy:         policy,
 			})
-			// Wait only for child workflow start acknowledgement so the supervisor
-			// loop never blocks on supplier transit and safely rotates ContinueAsNew.
 			_ = f.GetChildWorkflowExecution().Get(ctx, nil)
 			summary = fmt.Sprintf("Dispatched PurchaseWorkflow %s for %.0f m of %s", poWorkflowID, meters, sku)
 
@@ -145,13 +161,29 @@ func FactorySupervisorWorkflow(ctx workflow.Context, st SupervisorState) error {
 				TenantID:  st.TenantID,
 				ThreadID:  "vendor-risk:" + entity + ":" + key,
 				FromAgent: domain.AgentSupervisor,
-				ToAgent:   domain.AgentPeople,
+				ToAgent:   domain.AgentFinance,
 				Topic:     "vendor_risk",
-				Body:      fmt.Sprintf("CRITICAL vendor risk on %s: %s. Review before assigning new lots.", entity, detail),
+				Body:      fmt.Sprintf("CRITICAL vendor risk on %s: %s. Investigate vendor history and audit open payouts.", entity, detail),
 				Payload:   map[string]any{"vendor": entity, "detail": detail},
 				DedupeKey: "mgr-vendor-risk:" + key,
 			})
-			summary = "Flagged CRITICAL vendor risk for " + entity
+			if workflow.GetVersion(ctx, "supervisor-autonomous-finance-v3", workflow.DefaultVersion, 1) >= 1 {
+				finWFID := "agent:" + st.TenantID + ":finance:" + key
+				cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+					WorkflowID:        finWFID,
+					ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
+				})
+				f := workflow.ExecuteChildWorkflow(cctx, AutonomousAgentWorkflow, AgentMissionInput{
+					TenantID:   st.TenantID,
+					AgentName:  domain.AgentFinance,
+					Goal:       fmt.Sprintf("Duplicate bill alert for vendor %s (%s). Inspect factory snapshot, shared context, and memories; record vendor risk and advise owner if action is needed.", entity, detail),
+					SenderRole: "system",
+					ThreadID:   "vendor-risk:" + entity + ":" + key,
+					TaintLevel: policy.TaintTrusted,
+				})
+				_ = f.GetChildWorkflowExecution().Get(ctx, nil)
+			}
+			summary = "Flagged CRITICAL vendor risk & dispatched FinanceControllerAgent for " + entity
 
 		case "lot_delayed":
 			entity := ev.Entity
@@ -175,13 +207,29 @@ func FactorySupervisorWorkflow(ctx workflow.Context, st SupervisorState) error {
 				TenantID:  st.TenantID,
 				ThreadID:  "lot-delayed:" + entity + ":" + key,
 				FromAgent: domain.AgentSupervisor,
-				ToAgent:   domain.AgentPeople,
+				ToAgent:   domain.AgentOps,
 				Topic:     "lot_delayed",
-				Body:      fmt.Sprintf("Lot %s delayed: %s. Evaluate backup karigar for live reassignment.", entity, detail),
+				Body:      fmt.Sprintf("Lot %s delayed: %s. Inspect karigar load & rework and autonomously split/reassign if a healthy backup is free.", entity, detail),
 				Payload:   map[string]any{"lot": entity, "detail": detail},
 				DedupeKey: "mgr-lot-delayed:" + key,
 			})
-			summary = "Alerted People agent of delayed lot " + entity
+			if workflow.GetVersion(ctx, "supervisor-autonomous-ops-v3", workflow.DefaultVersion, 1) >= 1 {
+				opsWFID := "agent:" + st.TenantID + ":ops:" + key
+				cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+					WorkflowID:        opsWFID,
+					ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
+				})
+				f := workflow.ExecuteChildWorkflow(cctx, AutonomousAgentWorkflow, AgentMissionInput{
+					TenantID:   st.TenantID,
+					AgentName:  domain.AgentOps,
+					Goal:       fmt.Sprintf("Delayed lot %s (%s). Call get_lot, list_karigars, and recall_memories. If a healthy backup karigar is available within rework cap, autonomously recover via reassign_lot_cas or split_lot_cas.", entity, detail),
+					SenderRole: "system",
+					ThreadID:   "lot-delayed:" + entity + ":" + key,
+					TaintLevel: policy.TaintTrusted,
+				})
+				_ = f.GetChildWorkflowExecution().Get(ctx, nil)
+			}
+			summary = "Dispatched ProductionOpsAgent for delayed lot " + entity
 
 		case "order_delivered":
 			entity := ev.Entity
@@ -239,6 +287,15 @@ func FactorySupervisorWorkflow(ctx workflow.Context, st SupervisorState) error {
 				TenantID: st.TenantID, Kind: ev.Kind, DedupeKey: key,
 			}).Get(ctx, &summary); err != nil {
 				return err
+			}
+			// Also wake the persistent CompanyManagerAgent entity to reason over proactive sweep findings.
+			if workflow.GetVersion(ctx, "supervisor-wake-manager-entity-v3", workflow.DefaultVersion, 1) >= 1 {
+				_ = workflow.SignalExternalWorkflow(ctx, ManagerAgentWorkflowID(st.TenantID), "", SignalAgentGoal, AgentGoalEvent{
+					Goal:       fmt.Sprintf("Proactive %s sweep completed (%s). Inspect live factory state and delegate any autonomous recovery needed to ops, procurement, or finance.", ev.Kind, summary),
+					SenderRole: "system",
+					TaintLevel: policy.TaintTrusted,
+					ThreadID:   "sweep:" + key,
+				}).Get(ctx, nil)
 			}
 		}
 		st.EventsInRun++

@@ -245,33 +245,95 @@ func (OfflineReasoner) ReasonOneTurn(_ context.Context, req TurnRequest) (TurnRe
 		}
 	}
 
-	// Turn 2: Publish grounded summary or delegate procurement/ops if goal asks for it.
+	// Turn 2: Act on live observations from Turn 1 via governed writes/delegation.
 	if req.TurnNo == 2 {
-		if req.AgentName == "manager" && (strings.Contains(goalLow, "stock") || strings.Contains(goalLow, "fabric") || strings.Contains(goalLow, "restock") || strings.Contains(goalLow, "po")) {
-			return TurnResponse{
-				ToolCalls: []ToolCall{{
-					ID:   "off-2-del-proc",
+		switch req.AgentName {
+		case "manager":
+			if strings.Contains(goalLow, "stock") || strings.Contains(goalLow, "fabric") || strings.Contains(goalLow, "restock") || strings.Contains(goalLow, "po") {
+				return TurnResponse{
+					ToolCalls: []ToolCall{{
+						ID:   "off-2-del-proc",
+						Name: "delegate_to_agent",
+						Args: map[string]any{
+							"target_agent":    "procurement",
+							"objective":       "Audit warehouse fabric stock and open POs for: " + req.Goal,
+							"boundaries":      "Only raise an in-policy PO if stock is genuinely short and no active PO covers it.",
+							"expected_output": "SKU stock summary and any PO raised",
+						},
+					}},
+					Model: "offline-agent", Source: "offline-reasoner",
+				}, nil
+			}
+			if strings.Contains(goalLow, "lot") || strings.Contains(goalLow, "late") || strings.Contains(goalLow, "karigar") || strings.Contains(goalLow, "reassign") {
+				return TurnResponse{
+					ToolCalls: []ToolCall{{
+						ID:   "off-2-del-ops",
+						Name: "delegate_to_agent",
+						Args: map[string]any{
+							"target_agent":    "ops",
+							"objective":       "Investigate open/late lots and karigar capacity for: " + req.Goal,
+							"boundaries":      "Use CAS expected_version and obey rework <= 10% cap.",
+							"expected_output": "Lot recovery actions or recommendation",
+						},
+					}},
+					Model: "offline-agent", Source: "offline-reasoner",
+				}, nil
+			}
+
+		case "procurement":
+			// Inspect stock & PO tool outputs from Turn 1; if any SKU is low and not covered by an active PO, raise a PO!
+			if sku, needMeters := findLowStockSKUFromMessages(req.Messages); sku != "" {
+				return TurnResponse{
+					ToolCalls: []ToolCall{{
+						ID:   "off-2-po",
+						Name: "raise_purchase_order",
+						Args: map[string]any{
+							"sku":           sku,
+							"meters":        needMeters,
+							"supplier_name": "Surat Textile Mills",
+							"reason":        "Autonomous replenishment after inspecting stock & open POs",
+						},
+					}},
+					Model: "offline-agent", Source: "offline-reasoner",
+				}, nil
+			}
+
+		case "comms":
+			calls := []ToolCall{{
+				ID:   "off-2-ctx",
+				Name: "publish_shared_context_cas",
+				Args: map[string]any{
+					"scope":            "company",
+					"key":              "comms_inbound_issue",
+					"severity":         "WARN",
+					"summary":          "Logged inbound WhatsApp disruption for ops recovery: " + clip(req.Goal, 140),
+					"expected_version": -1,
+				},
+			}}
+			if strings.Contains(goalLow, "machine") || strings.Contains(goalLow, "shift") || strings.Contains(goalLow, "broken") {
+				calls = append(calls, ToolCall{
+					ID:   "off-2-del-ops",
 					Name: "delegate_to_agent",
 					Args: map[string]any{
-						"target_agent":    "procurement",
-						"objective":       "Audit warehouse fabric stock and open POs for: " + req.Goal,
-						"boundaries":      "Only raise an in-policy PO if stock is genuinely short and no active PO covers it.",
-						"expected_output": "SKU stock summary and any PO raised",
+						"target_agent":    "ops",
+						"objective":       "Karigar reported floor disruption: " + clip(req.Goal, 160),
+						"boundaries":      "Inspect open lots & healthy low-rework backups; split or reassign only with CAS expected_version.",
+						"expected_output": "Recovery action or escalation summary",
 					},
-				}},
-				Model: "offline-agent", Source: "offline-reasoner",
-			}, nil
-		}
-		if req.AgentName == "comms" {
+				})
+			}
+			return TurnResponse{ToolCalls: calls, Model: "offline-agent", Source: "offline-reasoner"}, nil
+
+		case "finance":
 			return TurnResponse{
 				ToolCalls: []ToolCall{{
-					ID:   "off-2-ctx",
+					ID:   "off-2-fin-ctx",
 					Name: "publish_shared_context_cas",
 					Args: map[string]any{
 						"scope":            "company",
-						"key":              "comms_inbound_issue",
-						"severity":         "WARN",
-						"summary":          "Logged inbound WhatsApp issue for ops review: " + clip(req.Goal, 140),
+						"key":              "finance_audit_alert",
+						"severity":         "CRITICAL",
+						"summary":          "FinanceControllerAgent audited alert: " + clip(req.Goal, 140),
 						"expected_version": -1,
 					},
 				}},
@@ -319,4 +381,48 @@ func (s *ScriptedReasoner) ReasonOneTurn(_ context.Context, req TurnRequest) (Tu
 		return s.turns[idx](req), nil
 	}
 	return TurnResponse{Content: "Mission complete.", Model: "scripted-test", Source: "scripted"}, nil
+}
+
+func findLowStockSKUFromMessages(msgs []Message) (string, float64) {
+	activePOs := map[string]bool{}
+	type stockRow struct {
+		SKU             string  `json:"sku"`
+		AvailableMeters float64 `json:"available_meters"`
+		ReorderPoint    float64 `json:"reorder_point_meters"`
+		LowStock        bool    `json:"low_stock"`
+	}
+	var stocks []stockRow
+	for _, m := range msgs {
+		if m.Role != "tool" {
+			continue
+		}
+		var env struct {
+			Result json.RawMessage `json:"result"`
+		}
+		if json.Unmarshal([]byte(m.Content), &env) != nil || len(env.Result) == 0 {
+			continue
+		}
+		if m.ToolName == "list_purchase_orders" {
+			var pos []struct {
+				SKU    string `json:"sku"`
+				Status string `json:"status"`
+			}
+			if json.Unmarshal(env.Result, &pos) == nil {
+				for _, p := range pos {
+					if p.Status == "ORDERED" || p.Status == "NEEDS_APPROVAL" {
+						activePOs[p.SKU] = true
+					}
+				}
+			}
+		}
+		if m.ToolName == "get_fabric_stock" {
+			_ = json.Unmarshal(env.Result, &stocks)
+		}
+	}
+	for _, st := range stocks {
+		if (st.LowStock || st.AvailableMeters <= st.ReorderPoint) && !activePOs[st.SKU] {
+			return st.SKU, 300
+		}
+	}
+	return "", 0
 }

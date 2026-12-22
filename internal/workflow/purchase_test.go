@@ -181,6 +181,8 @@ func TestPurchaseWorkflow_ExpensivePOAsksOwner(t *testing.T) {
 func TestSupervisor_LowStockSpawnsPurchaseWorkflow(t *testing.T) {
 	env := newEnv(t)
 	env.RegisterWorkflow(FactorySupervisorWorkflow)
+	// Legacy version path (before v3 agent-first cutover) still spawns PurchaseWorkflow directly.
+	env.OnGetVersion("supervisor-autonomous-agents-v3", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 
 	var ctxWrite activities.PublishContextInput
 	var msg activities.AgentMessageInput
@@ -228,7 +230,7 @@ func TestSupervisor_LowStockSpawnsPurchaseWorkflow(t *testing.T) {
 	require.Equal(t, domain.AgentSupervisor, ctxWrite.AuthorAgent)
 
 	require.Equal(t, domain.AgentSupervisor, msg.FromAgent)
-	require.Equal(t, domain.AgentPurchase, msg.ToAgent)
+	require.Equal(t, domain.AgentProcurement, msg.ToAgent)
 	require.Equal(t, "low_stock", msg.Topic)
 
 	require.Equal(t, 1, spawnCount, "supervisor must launch PurchaseWorkflow")

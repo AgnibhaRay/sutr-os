@@ -21,9 +21,7 @@ import (
 )
 
 func newAgentEnv(t *testing.T) *testsuite.TestWorkflowEnvironment {
-	env := newEnv(t)
-	env.RegisterWorkflow(AutonomousAgentWorkflow)
-	return env
+	return newEnv(t)
 }
 
 func mockAgentDefaults(env *testsuite.TestWorkflowEnvironment) {
@@ -374,4 +372,65 @@ func TestAutonomousAgent_PersistentContinueAsNewDrainsBufferedGoals(t *testing.T
 	require.True(t, workflow.IsContinueAsNewError(err), "expected ContinueAsNewError, got %v", err)
 	var canErr *workflow.ContinueAsNewError
 	require.ErrorAs(t, err, &canErr)
+}
+
+func TestLot_AutonomousOpsRecoversLateLotWithoutInterruptingOwner(t *testing.T) {
+	env, f := newEnv(t), &fakeLedger{}
+	f.mock(env)
+
+	var opsCalled atomic.Int32
+	env.OnWorkflow(AutonomousAgentWorkflow, mock.Anything, mock.Anything).Return(func(_ workflow.Context, in AgentMissionInput) (AgentMissionResult, error) {
+		opsCalled.Add(1)
+		require.Equal(t, domain.AgentOps, in.AgentName)
+		return AgentMissionResult{
+			AgentName:      domain.AgentOps,
+			Status:         "COMPLETED",
+			WritesExecuted: 1, // ProductionOpsAgent autonomously split/reassigned the lot!
+			FinalAnswer:    "Split remaining 40 pcs to Salma via split_lot_cas.",
+		}, nil
+	})
+
+	// Partial return day 3 -> late day 7/8 -> day 9 ProductionOpsAgent recovers autonomously -> day 10 remainder arrives!
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalLotReturn, domain.LotReturn{IdempotencyKey: "m1", ReturnedUnits: 60, Confidence: 0.95})
+	}, 3*day)
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalLotReturn, domain.LotReturn{IdempotencyKey: "m2", ReturnedUnits: 40, Confidence: 0.96})
+	}, 10*day)
+
+	env.ExecuteWorkflow(LotWorkflow, lotInput())
+	require.NoError(t, env.GetWorkflowError())
+	var r LotResult
+	require.NoError(t, env.GetWorkflowResult(&r))
+	require.Equal(t, domain.LotCompleted, r.Status)
+	require.Equal(t, 100, r.PiecesOut)
+	require.EqualValues(t, 1, opsCalled.Load(), "late lot must dispatch autonomous ProductionOpsAgent")
+	require.Zero(t, f.esc.Load(), "autonomous Ops recovery must complete with ZERO owner interruption")
+}
+
+func TestSupervisor_LowStockDispatchesAutonomousProcurementAgent(t *testing.T) {
+	env := newEnv(t)
+	env.RegisterWorkflow(FactorySupervisorWorkflow)
+	env.OnActivity(acts.PublishContext, mock.Anything, mock.Anything).Return(nil)
+	env.OnActivity(acts.PostAgentMessage, mock.Anything, mock.Anything).Return(nil)
+
+	var procInput AgentMissionInput
+	var procCalls atomic.Int32
+	env.OnWorkflow(AutonomousAgentWorkflow, mock.Anything, mock.Anything).Return(func(_ workflow.Context, in AgentMissionInput) (AgentMissionResult, error) {
+		procCalls.Add(1)
+		procInput = in
+		return AgentMissionResult{AgentName: domain.AgentProcurement, Status: "COMPLETED", WritesExecuted: 1}, nil
+	})
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalSupervisorEvent, SupervisorEvent{
+			Kind: "low_stock", SKU: "cambric-ivory", Meters: 350, Detail: "below reorder point", Key: "k-auto-1",
+		})
+	}, time.Second)
+
+	env.ExecuteWorkflow(FactorySupervisorWorkflow, SupervisorState{TenantID: "t1", MaxEventsPerRun: 1})
+	require.True(t, workflow.IsContinueAsNewError(env.GetWorkflowError()))
+	require.EqualValues(t, 1, procCalls.Load(), "v3 supervisor must dispatch autonomous ProcurementAgent")
+	require.Equal(t, domain.AgentProcurement, procInput.AgentName)
+	require.Contains(t, procInput.Goal, "cambric-ivory")
 }

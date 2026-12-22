@@ -54,10 +54,11 @@ func TestSupervisor_ContinueAsNewDrainsBufferedSignalsWithoutLoss(t *testing.T) 
 }
 
 func TestLot_GetVersionPreservesLegacyOrdersAndEnablesV1Triage(t *testing.T) {
-	// 1. Legacy order (started before deploy): DefaultVersion skips TriageLateLot & RememberFact.
+	// 1. Legacy order (started before deploy): DefaultVersion skips Ops agent, TriageLateLot & RememberFact.
 	envLegacy, fLegacy := newEnv(t), &fakeLedger{}
 	fLegacy.mock(envLegacy)
 	envLegacy.OnGetVersion("lot-bus-comms", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
+	envLegacy.OnGetVersion("lot-autonomous-ops-v3", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 	envLegacy.OnGetVersion("lot-exception-triage", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 	envLegacy.OnGetVersion("lot-episodic-memory", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 	envLegacy.RegisterDelayedCallback(func() {
@@ -71,9 +72,12 @@ func TestLot_GetVersionPreservesLegacyOrdersAndEnablesV1Triage(t *testing.T) {
 	envLegacy.AssertNotCalled(t, "TriageLateLot", mock.Anything, mock.Anything)
 	envLegacy.AssertNotCalled(t, "RememberFact", mock.Anything, mock.Anything)
 
-	// 2. New order (v1): runs bounded Triage Agent and records episodic memory.
+	// 2. New order (v1/v3): runs ProductionOpsAgent (falls back to Triage when no auto-write) and records episodic memory.
 	envV1, fV1 := newEnv(t), &fakeLedger{}
 	fV1.mock(envV1)
+	envV1.OnWorkflow(AutonomousAgentWorkflow, mock.Anything, mock.Anything).Return(AgentMissionResult{
+		Status: "COMPLETED", WritesExecuted: 0, FinalAnswer: "escalate to owner",
+	}, nil)
 	envV1.RegisterDelayedCallback(func() {
 		envV1.SignalWorkflow(SignalLotReturn, domain.LotReturn{IdempotencyKey: "m1", ReturnedUnits: 60, Confidence: 0.95})
 	}, 3*day)

@@ -14,6 +14,8 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
 
+	"github.com/AryaMajumder38/kedon-agent/internal/domain"
+	"github.com/AryaMajumder38/kedon-agent/internal/policy"
 	"github.com/AryaMajumder38/kedon-agent/internal/workflow"
 )
 
@@ -35,7 +37,7 @@ var defaultSpecs = []spec{
 // for a tenant using full tenantID (zero prefix collisions) plus schedule
 // jitter (prevents 500-factory 09:00 IST thundering herds).
 func EnsureFactoryAutonomousLoops(ctx context.Context, c client.Client, taskQueue, tenantID string, demoMode bool) error {
-	// 1. Ensure permanent Entity Workflow is running.
+	// 1. Ensure permanent Supervisor & Always-On CompanyManagerAgent Entity are running.
 	_, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID:                    workflow.SupervisorWorkflowID(tenantID),
 		TaskQueue:             taskQueue,
@@ -44,6 +46,23 @@ func EnsureFactoryAutonomousLoops(ctx context.Context, c client.Client, taskQueu
 	var already *serviceerror.WorkflowExecutionAlreadyStarted
 	if err != nil && !errors.As(err, &already) {
 		return fmt.Errorf("start supervisor %s: %w", tenantID, err)
+	}
+
+	_, err = c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID:                    workflow.ManagerAgentWorkflowID(tenantID),
+		TaskQueue:             taskQueue,
+		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY,
+	}, workflow.AutonomousAgentWorkflow, workflow.AgentMissionInput{
+		TenantID:       tenantID,
+		AgentName:      domain.AgentSupervisor,
+		SenderRole:     "system",
+		ThreadID:       workflow.ManagerAgentWorkflowID(tenantID),
+		TaintLevel:     policy.TaintTrusted,
+		Persistent:     true,
+		MaxGoalsPerRun: 25,
+	})
+	if err != nil && !errors.As(err, &already) {
+		return fmt.Errorf("start persistent manager agent %s: %w", tenantID, err)
 	}
 
 	// 2. Ensure all 4 proactive Temporal Schedules exist with Overlap=SKIP + Jitter.

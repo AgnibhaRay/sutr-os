@@ -117,6 +117,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /v1/tenants/{tenant}/ask", s.auth(s.ask))
 	mux.HandleFunc("POST /v1/tenants/{tenant}/manage", s.auth(s.manage))
 	mux.HandleFunc("POST /v1/tenants/{tenant}/agents/run", s.auth(s.runAgent))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/agents/manager/goal", s.auth(s.sendPersistentManagerGoal))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-sessions", s.auth(s.listAgentSessions))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-sessions/{id}", s.auth(s.getAgentSession))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/tool-executions", s.auth(s.listToolExecutions))
@@ -256,13 +257,15 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Prompt     string `json:"prompt"`
 		SenderRole string `json:"sender_role"`
-		Autonomous bool   `json:"autonomous"`
+		Legacy     bool   `json:"legacy"`
 	}
 	if err := decodeLimited(w, r, &req); err != nil || strings.TrimSpace(req.Prompt) == "" {
 		writeErr(w, 400, "prompt is required")
 		return
 	}
-	if req.Autonomous {
+	// Agent-First default: route directives directly to durable AutonomousAgentWorkflow
+	// (CompanyManagerAgent) on Temporal so the LLM decides tools & delegations dynamically.
+	if s.Temporal != nil && !req.Legacy {
 		s.dispatchAutonomousAgent(w, r, r.PathValue("tenant"), domain.AgentSupervisor, req.Prompt, req.SenderRole, 20)
 		return
 	}
@@ -281,6 +284,72 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, resp)
+}
+
+// sendPersistentManagerGoal sends a synchronous validated UpdateAgentGoal to
+// the factory's always-on persistent CompanyManagerAgent entity (surviving across
+// days/months via rolling memory compaction + ContinueAsNew).
+func (s *Server) sendPersistentManagerGoal(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Goal       string `json:"goal"`
+		SenderRole string `json:"sender_role"`
+	}
+	if err := decodeLimited(w, r, &req); err != nil || strings.TrimSpace(req.Goal) == "" {
+		writeErr(w, 400, "goal is required")
+		return
+	}
+	role := strings.ToLower(strings.TrimSpace(req.SenderRole))
+	if role != "owner" && role != "manager" {
+		writeErr(w, 403, fmt.Sprintf("role %q cannot direct persistent manager agent", role))
+		return
+	}
+	if s.Temporal == nil {
+		writeErr(w, 503, "temporal client unavailable")
+		return
+	}
+	tenant := r.PathValue("tenant")
+	wfID := workflow.ManagerAgentWorkflowID(tenant)
+	ev := workflow.AgentGoalEvent{
+		Goal:       req.Goal,
+		SenderRole: role,
+		TaintLevel: policy.TaintTrusted,
+		ThreadID:   wfID,
+	}
+	// Ensure persistent entity exists, then send validated UpdateAgentGoal.
+	_, _ = s.Temporal.ExecuteWorkflow(r.Context(), client.StartWorkflowOptions{
+		ID:                    wfID,
+		TaskQueue:             s.taskQueue(),
+		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY,
+		Priority:              temporal.Priority{PriorityKey: 2, FairnessKey: tenant},
+	}, workflow.AutonomousAgentWorkflow, workflow.AgentMissionInput{
+		TenantID:       tenant,
+		AgentName:      domain.AgentSupervisor,
+		SenderRole:     "system",
+		ThreadID:       wfID,
+		TaintLevel:     policy.TaintTrusted,
+		Persistent:     true,
+		MaxGoalsPerRun: 25,
+	})
+	uh, err := s.Temporal.UpdateWorkflow(r.Context(), client.UpdateWorkflowOptions{
+		WorkflowID:   wfID,
+		UpdateName:   workflow.UpdateAgentGoal,
+		Args:         []any{ev},
+		WaitForStage: client.WorkflowUpdateStageCompleted,
+	})
+	if err != nil {
+		if serr := s.Temporal.SignalWorkflow(r.Context(), wfID, "", workflow.SignalAgentGoal, ev); serr != nil {
+			writeErr(w, 502, "persistent manager agent unreachable")
+			return
+		}
+		writeJSON(w, 202, map[string]any{"workflow_id": wfID, "status": "queued_via_signal"})
+		return
+	}
+	var ack string
+	if err := uh.Get(r.Context(), &ack); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 202, map[string]any{"workflow_id": wfID, "status": ack})
 }
 
 func (s *Server) runAgent(w http.ResponseWriter, r *http.Request) {

@@ -30,8 +30,11 @@ type Config struct {
 }
 
 // Load reads env vars with local-dev defaults matching docker-compose.yml.
+// Auto-detects KEDON_LLM_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or GROQ_API_KEY
+// so live probabilistic agents activate immediately with any standard provider key.
 func Load() Config {
 	cpus := max(runtime.GOMAXPROCS(0), 2)
+	llmKey, llmBase, llmModel := resolveLLMConfig()
 	return Config{
 		DatabaseURL:        env("DATABASE_URL", "postgres://kedon:kedon@127.0.0.1:5433/kedon?sslmode=disable"),
 		TemporalAddress:    env("TEMPORAL_ADDRESS", "127.0.0.1:7233"),
@@ -44,12 +47,37 @@ func Load() Config {
 		EncryptionKey:      os.Getenv("KEDON_ENCRYPTION_KEY"),
 		WebhookSecret:      os.Getenv("KEDON_WEBHOOK_SECRET"),
 		APIKey:             os.Getenv("KEDON_API_KEY"),
-		LLMBaseURL:         env("KEDON_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
-		LLMAPIKey:          os.Getenv("KEDON_LLM_API_KEY"),
-		LLMModel:           env("KEDON_LLM_MODEL", "gemini-2.5-flash"),
+		LLMBaseURL:         llmBase,
+		LLMAPIKey:          llmKey,
+		LLMModel:           llmModel,
 		LLMRateLimit:       envFloat("LLM_ACTIVITIES_PER_SECOND", 10),
 		WorkerMaxActivity:  envInt("WORKER_MAX_CONCURRENT_ACTIVITIES", cpus*32),
 		WorkerMaxWorkflow:  envInt("WORKER_MAX_CONCURRENT_WORKFLOWS", cpus*64),
+	}
+}
+
+func resolveLLMConfig() (apiKey, baseURL, model string) {
+	switch {
+	case os.Getenv("KEDON_LLM_API_KEY") != "":
+		return os.Getenv("KEDON_LLM_API_KEY"),
+			env("KEDON_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
+			env("KEDON_LLM_MODEL", "gemini-2.5-flash")
+	case os.Getenv("OPENAI_API_KEY") != "":
+		return os.Getenv("OPENAI_API_KEY"),
+			env("KEDON_LLM_BASE_URL", "https://api.openai.com/v1"),
+			env("KEDON_LLM_MODEL", "gpt-4o-mini")
+	case os.Getenv("GEMINI_API_KEY") != "":
+		return os.Getenv("GEMINI_API_KEY"),
+			env("KEDON_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
+			env("KEDON_LLM_MODEL", "gemini-2.5-flash")
+	case os.Getenv("GROQ_API_KEY") != "":
+		return os.Getenv("GROQ_API_KEY"),
+			env("KEDON_LLM_BASE_URL", "https://api.groq.com/openai/v1"),
+			env("KEDON_LLM_MODEL", "llama-3.3-70b-versatile")
+	default:
+		return "",
+			env("KEDON_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
+			env("KEDON_LLM_MODEL", "gemini-2.5-flash")
 	}
 }
 

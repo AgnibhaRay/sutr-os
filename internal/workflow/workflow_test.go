@@ -35,8 +35,10 @@ func newEnv(t *testing.T) *testsuite.TestWorkflowEnvironment {
 	env.RegisterWorkflow(PaymentWorkflow)
 	env.RegisterWorkflow(DispatchWorkflow)
 	env.RegisterWorkflow(PurchaseWorkflow)
+	env.RegisterWorkflow(AutonomousAgentWorkflow)
 	env.RegisterActivity(&activities.Activities{})
 	env.OnSignalExternalWorkflow(mock.Anything, mock.Anything, mock.Anything, SignalSupervisorEvent, mock.Anything).Return(nil).Maybe()
+	env.OnSignalExternalWorkflow(mock.Anything, mock.Anything, mock.Anything, SignalAgentGoal, mock.Anything).Return(nil).Maybe()
 	return env
 }
 
@@ -133,6 +135,9 @@ func TestLot_HappyPathIsFullyAutonomous(t *testing.T) {
 func TestLot_LateKarigarIsChasedThenEscalatedThenClosedShort(t *testing.T) {
 	env, f := newEnv(t), &fakeLedger{}
 	f.mock(env)
+	env.OnWorkflow(AutonomousAgentWorkflow, mock.Anything, mock.Anything).Return(AgentMissionResult{
+		Status: "COMPLETED", WritesExecuted: 0, FinalAnswer: "no free backup available",
+	}, nil)
 	// Partial return on day 3, then silence. SLA day 7 → reminders day 7 and 8 → owner asked day 9.
 	env.RegisterDelayedCallback(func() {
 		env.SignalWorkflow(SignalLotReturn, domain.LotReturn{IdempotencyKey: "m1", ReturnedUnits: 60, Confidence: 0.95})
@@ -314,6 +319,9 @@ func TestOrder_StockShortfallRestocksThenSagaReleasesOnFailure(t *testing.T) {
 		return ledger.StockReservationResult{Reserved: true, AvailableAfter: 200}, nil
 	})
 	env.OnActivity(acts.Escalate, mock.Anything, mock.Anything).Return("esc-stock", nil)
+	env.OnWorkflow(AutonomousAgentWorkflow, mock.Anything, mock.Anything).Return(AgentMissionResult{
+		Status: "COMPLETED", WritesExecuted: 0, FinalAnswer: "no open PO in transit",
+	}, nil)
 	env.OnActivity(acts.RestockFabric, mock.Anything, mock.Anything).Return(520.0, nil)
 	env.OnActivity(acts.SetOrderStatus, mock.Anything, mock.Anything).Return(nil)
 	// Simulate no dyer available after fabric was reserved -> Saga must release the reserved fabric.
@@ -349,6 +357,9 @@ func TestOrder_CancelSignalInterruptsWaitAndMarksCancelled(t *testing.T) {
 		return false, nil
 	})
 	env.OnActivity(acts.Escalate, mock.Anything, mock.Anything).Return("esc-stock-cancel", nil)
+	env.OnWorkflow(AutonomousAgentWorkflow, mock.Anything, mock.Anything).Return(AgentMissionResult{
+		Status: "COMPLETED", WritesExecuted: 0, FinalAnswer: "shortfall confirmed",
+	}, nil)
 	env.OnActivity(acts.SetOrderStatus, mock.Anything, mock.Anything).Return(nil)
 
 	env.RegisterDelayedCallback(func() {

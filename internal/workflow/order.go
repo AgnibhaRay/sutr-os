@@ -11,6 +11,7 @@ import (
 	"github.com/AryaMajumder38/kedon-agent/internal/activities"
 	"github.com/AryaMajumder38/kedon-agent/internal/domain"
 	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/kedon-agent/internal/policy"
 )
 
 // StageResult summarises one production stage.
@@ -215,11 +216,31 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 				}
 				break
 			}
-			// Warehouse shortfall: ask owner whether to trigger a supplier restock or decline.
+			// Agent-first shortfall triage: let ProcurementAgent inspect stock + in-flight POs
+			// before interrupting the owner.
+			stockQuestion := fmt.Sprintf("Order %s needs %.2f m of %s, but only %.2f m is in stock (short by %.2f m). Restock from supplier or reject?",
+				in.OrderCode, neededMeters, sku, res.AvailableAfter, res.ShortBy)
+			if workflow.GetVersion(ctx, "order-autonomous-procurement-v3", workflow.DefaultVersion, 1) >= 1 {
+				pctx := workflow.WithChildOptions(runCtx, workflow.ChildWorkflowOptions{
+					WorkflowID: fmt.Sprintf("agent:%s:procurement:short:%s:%d", in.TenantID, in.OrderID, restockRound),
+				})
+				var procRes AgentMissionResult
+				if perr := workflow.ExecuteChildWorkflow(pctx, AutonomousAgentWorkflow, AgentMissionInput{
+					TenantID:  in.TenantID,
+					AgentName: domain.AgentProcurement,
+					Goal: fmt.Sprintf("Order %s needs %.2f m of %s (only %.2f m free, short %.2f m). Inspect get_fabric_stock and list_purchase_orders; raise an in-policy PO if none is already in transit, and report ETA/cost.",
+						in.OrderCode, neededMeters, sku, res.AvailableAfter, res.ShortBy),
+					SenderRole: "system",
+					ThreadID:   "order:" + in.OrderCode,
+					TaintLevel: policy.TaintTrusted,
+				}).Get(runCtx, &procRes); perr == nil && procRes.FinalAnswer != "" {
+					stockQuestion = fmt.Sprintf("%s [ProcurementAgent: %s]", stockQuestion, procRes.FinalAnswer)
+				}
+			}
+			// Warehouse shortfall: ask owner whether to trigger immediate restock or decline.
 			d, err := askOwner(runCtx, in.Policy, activities.EscalateInput{
 				TenantID: in.TenantID, OrderID: in.OrderID, Agent: domain.AgentFabric, Kind: "stock_short",
-				Question: fmt.Sprintf("Order %s needs %.2f m of %s, but only %.2f m is in stock (short by %.2f m). Restock from supplier or reject?",
-					in.OrderCode, neededMeters, sku, res.AvailableAfter, res.ShortBy),
+				Question:  stockQuestion,
 				Options:   []string{domain.DecisionRestock, domain.DecisionReject},
 				Context:   res,
 				DedupeKey: fmt.Sprintf("stock-short:%s:%d", in.OrderID, restockRound),

@@ -105,6 +105,18 @@ func TestValidate_HallucinatedRejectedUnitsCapsOverallConfidence(t *testing.T) {
 	}
 }
 
+func TestValidate_PreservesIssueReportAndETAUpdate(t *testing.T) {
+	for _, intent := range []Intent{IntentIssueReport, IntentETAUpdate} {
+		got := Validate(Extraction{
+			Intent: intent, LotCode: "M0060",
+			Confidence: map[string]float64{"intent": 0.95, "lot": 0.99},
+		}, "Bhaiya machine toot gayi on lot M0060")
+		if got.Intent != intent || got.Overall < 0.9 {
+			t.Fatalf("Validate must preserve %s, got %+v", intent, got)
+		}
+	}
+}
+
 type transientErrExtractor struct{ code int }
 
 func (f transientErrExtractor) Extract(context.Context, string) (Extraction, error) {

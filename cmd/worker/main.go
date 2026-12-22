@@ -83,7 +83,7 @@ func main() {
 			APIKey:          cfg.LLMAPIKey,
 			Model:           cfg.LLMModel,
 			MaxSteps:        5,
-			MaxTokens:       768,
+			MaxTokens:       2048,
 			MaxToolsPerStep: 4,
 			HTTP:            httpClient,
 			OnStep: func(ctx context.Context, step int) {

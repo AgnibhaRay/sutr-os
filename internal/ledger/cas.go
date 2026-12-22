@@ -272,6 +272,12 @@ func (s *Store) SplitLotCAS(ctx context.Context, tenantID, lotCode string, expec
 			return err
 		}
 
+		// Ensure lot_code_seq is ahead of any manually imported/seeded lot codes.
+		_, _ = tx.Exec(ctx, `SELECT setval('lot_code_seq', GREATEST(
+			(SELECT last_value FROM lot_code_seq),
+			COALESCE((SELECT MAX(substring(lot_code FROM 2)::bigint) FROM lots WHERE lot_code ~ '^M[0-9]+$'), 50)
+		))`)
+
 		var newLotID, newLotCode string
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO lots (tenant_id, order_id, stage, seq, karigar_id, unit, pieces_in, sla_due_at, workflow_id)

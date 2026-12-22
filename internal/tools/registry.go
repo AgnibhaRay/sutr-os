@@ -163,7 +163,7 @@ func Catalog() map[string]ToolDef {
 				Name: "recall_memories", DefaultTier: policy.Tier0Read,
 				AllowedAgents: allAgents, AllowedRoles: allRoles,
 			},
-			Description: "Recall long-term episodic memories about a karigar, buyer, sku, or factory.",
+			Description: "Recall long-term episodic memories about a karigar, buyer, sku, or factory. Omit entity_type and entity_id to list all recent memories in one call (do not guess arbitrary entity_id strings).",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -211,7 +211,7 @@ func Catalog() map[string]ToolDef {
 				"type": "object",
 				"properties": map[string]any{
 					"lot_code":         map[string]any{"type": "string"},
-					"to_karigar":       map[string]any{"type": "string"},
+					"to_karigar":       map[string]any{"type": "string", "description": "Karigar name (e.g. 'Salma') or UUID from list_karigars"},
 					"expected_version": map[string]any{"type": "integer"},
 					"reason":           map[string]any{"type": "string"},
 				},
@@ -236,7 +236,7 @@ func Catalog() map[string]ToolDef {
 				"properties": map[string]any{
 					"lot_code":         map[string]any{"type": "string"},
 					"move_units":       map[string]any{"type": "number"},
-					"to_karigar":       map[string]any{"type": "string"},
+					"to_karigar":       map[string]any{"type": "string", "description": "Karigar name (e.g. 'Salma') or UUID from list_karigars"},
 					"expected_version": map[string]any{"type": "integer"},
 					"reason":           map[string]any{"type": "string"},
 				},
@@ -253,7 +253,7 @@ func Catalog() map[string]ToolDef {
 				RequiredFields: []string{"sku", "meters", "reason"},
 				NumericBounds:  map[string]policy.NumericBound{"meters": {Min: 10, Max: 100_000}},
 			},
-			Description: "Launch a durable PurchaseWorkflow for fabric replenishment (auto-executes up to factory PO ceiling; pauses for owner HITL if larger).",
+			Description: "Launch a durable PurchaseWorkflow for fabric replenishment (auto-executes up to factory PO ceiling; pauses for owner HITL if larger). supplier_name is optional and defaults to approved mill 'Surat Textile Mills'.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -342,7 +342,7 @@ func Catalog() map[string]ToolDef {
 				Mutating:       true,
 				RequiredFields: []string{"to_agent", "topic", "body"},
 			},
-			Description: "Post an immutable message to another agent on the inter-agent communication bus.",
+			Description: "Log an informational audit memo on the inter-agent bus. NOTE: memo-only — this does NOT wake up or execute the target agent and NEVER mutates lots/POs/WhatsApp. To make a specialist agent actually execute work, call delegate_to_agent.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

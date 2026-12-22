@@ -79,10 +79,11 @@ type Runner struct {
 }
 
 type chatMsg struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
+	Role         string          `json:"role"`
+	Content      string          `json:"content,omitempty"`
+	ToolCallID   string          `json:"tool_call_id,omitempty"`
+	ToolCalls    []toolCall      `json:"tool_calls,omitempty"`
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 type toolCall struct {
@@ -92,6 +93,7 @@ type toolCall struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"`
 	} `json:"function"`
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 // Run executes up to MaxSteps of (think -> read-only tool call -> observe).
@@ -111,7 +113,7 @@ func (r *Runner) RunWithUsage(ctx context.Context, systemPrompt, userPrompt stri
 	}
 	maxTokens := r.MaxTokens
 	if maxTokens <= 0 {
-		maxTokens = 768
+		maxTokens = 2048
 	}
 	maxToolsPerStep := r.MaxToolsPerStep
 	if maxToolsPerStep <= 0 {

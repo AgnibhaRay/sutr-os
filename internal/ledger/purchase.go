@@ -122,18 +122,19 @@ func (s *Store) ReassignLot(ctx context.Context, tenantID, lotID, newKarigarID, 
 	})
 }
 
-// FindKarigarByName resolves a karigar by escaped name prefix (and returns role
-// so callers verify role matches stage before reassigning).
-func (s *Store) FindKarigarByName(ctx context.Context, tenantID, name string) (domain.KarigarCandidate, string, error) {
+// FindKarigarByName resolves a karigar by exact UUID or escaped name prefix
+// (and returns role so callers verify role matches stage before reassigning).
+func (s *Store) FindKarigarByName(ctx context.Context, tenantID, nameOrID string) (domain.KarigarCandidate, string, error) {
 	var k domain.KarigarCandidate
 	var role string
-	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.TrimSpace(name))
+	raw := strings.TrimSpace(nameOrID)
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(raw)
 	err := s.Pool.QueryRow(ctx, `
 		SELECT k.id, k.name, k.phone, k.role, k.capacity_per_day, k.rework_count, k.completed_lots,
 		       COUNT(l.id) FILTER (WHERE l.status IN ('ISSUED','LATE')) AS active
 		FROM karigars k LEFT JOIN lots l ON l.karigar_id = k.id
-		WHERE k.tenant_id = $1 AND lower(k.name) LIKE lower($2) || '%' ESCAPE '\'
-		GROUP BY k.id ORDER BY k.name LIMIT 1`, tenantID, escaped).
+		WHERE k.tenant_id = $1 AND (k.id::text = $2 OR lower(k.name) LIKE lower($3) || '%' ESCAPE '\')
+		GROUP BY k.id ORDER BY k.name LIMIT 1`, tenantID, raw, escaped).
 		Scan(&k.ID, &k.Name, &k.Phone, &role, &k.CapacityPerDay, &k.ReworkCount, &k.CompletedLots, &k.ActiveLots)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return k, "", ErrNotFound

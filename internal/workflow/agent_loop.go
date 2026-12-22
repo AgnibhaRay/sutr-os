@@ -325,8 +325,17 @@ func runAutonomousMission(
 			ContextPrompt: loaded.ContextPrompt,
 			Messages:      trimWorkingMessages(messages, 24),
 			TurnNo:        turn,
-			MaxTokens:     900,
+			MaxTokens:     2048,
 		}).Get(ctx, &resp); err != nil {
+			st.Status = "FAILED"
+			_ = saveSession(ctx, ledger.AgentSession{
+				WorkflowID: wfID, TenantID: in.TenantID, AgentName: in.AgentName, Goal: ev.Goal,
+				SenderRole: ev.SenderRole, ThreadID: ev.ThreadID, ParentWorkflowID: in.ParentWorkflowID,
+				DelegationDepth: in.DelegationDepth, TaintLevel: ev.TaintLevel, Status: "FAILED",
+				Turns: turn, PromptTokens: promptToks, CompletionTokens: compToks, TotalTokens: totalToks,
+				WritesExecuted: writesExecuted, HITLApprovals: hitlApprovals, RollingSummary: rollingSummary,
+				FinalSummary: "LLM turn failed: " + err.Error(),
+			})
 			return AgentMissionResult{}, err
 		}
 

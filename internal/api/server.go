@@ -266,7 +266,7 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request) {
 	// Agent-First default: route directives directly to durable AutonomousAgentWorkflow
 	// (CompanyManagerAgent) on Temporal so the LLM decides tools & delegations dynamically.
 	if s.Temporal != nil && !req.Legacy {
-		s.dispatchAutonomousAgent(w, r, r.PathValue("tenant"), domain.AgentSupervisor, req.Prompt, req.SenderRole, 20)
+		s.dispatchAutonomousAgent(w, r, r.PathValue("tenant"), domain.AgentSupervisor, req.Prompt, req.SenderRole, 55)
 		return
 	}
 	resp, err := s.Manager.Direct(r.Context(), manager.DirectiveRequest{
@@ -355,6 +355,7 @@ func (s *Server) sendPersistentManagerGoal(w http.ResponseWriter, r *http.Reques
 func (s *Server) runAgent(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Agent       string `json:"agent"`
+		AgentName   string `json:"agent_name"`
 		Goal        string `json:"goal"`
 		SenderRole  string `json:"sender_role"`
 		WaitSeconds int    `json:"wait_seconds"`
@@ -364,6 +365,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	agentName := strings.ToLower(strings.TrimSpace(req.Agent))
+	if agentName == "" {
+		agentName = strings.ToLower(strings.TrimSpace(req.AgentName))
+	}
 	if agentName == "" {
 		agentName = domain.AgentSupervisor
 	}
@@ -412,16 +416,16 @@ func (s *Server) dispatchAutonomousAgent(w http.ResponseWriter, r *http.Request,
 	}
 
 	if waitSeconds <= 0 {
-		waitSeconds = 20
+		waitSeconds = 55
 	}
-	if waitSeconds > 25 {
-		waitSeconds = 25
+	if waitSeconds > 60 {
+		waitSeconds = 60
 	}
 	waitCtx, cancel := context.WithTimeout(r.Context(), time.Duration(waitSeconds)*time.Second)
 	defer cancel()
 	var res workflow.AgentMissionResult
 	if err := run.Get(waitCtx, &res); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(waitCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 			writeJSON(w, 202, map[string]any{
 				"workflow_id": wfID,
 				"agent_name":  agentName,

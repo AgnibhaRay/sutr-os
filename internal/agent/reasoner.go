@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,20 +17,23 @@ import (
 
 // Message is one serialized turn in an autonomous agent's conversation history.
 type Message struct {
-	Role       string     `json:"role"` // user | assistant | tool | system
-	Content    string     `json:"content,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolName   string     `json:"tool_name,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	Role         string          `json:"role"` // user | assistant | tool | system
+	Content      string          `json:"content,omitempty"`
+	ToolCallID   string          `json:"tool_call_id,omitempty"`
+	ToolName     string          `json:"tool_name,omitempty"`
+	ToolCalls    []ToolCall      `json:"tool_calls,omitempty"`
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 // ToolCall is one deterministic tool invocation proposed by an LLM turn.
 // Always stored as a slice (never a Go map) so Temporal replay order is 100% deterministic.
+// ExtraContent preserves provider-specific metadata (e.g. Gemini 3 thought_signature).
 type ToolCall struct {
-	ID      string         `json:"id"`
-	Name    string         `json:"name"`
-	Args    map[string]any `json:"args"`
-	RawArgs string         `json:"raw_args,omitempty"`
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	Args         map[string]any  `json:"args"`
+	RawArgs      string          `json:"raw_args,omitempty"`
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 // TurnRequest holds the KV-cache-friendly prompt prefix + fresh state snapshot
@@ -76,7 +80,7 @@ func (r *OpenAITurnReasoner) ReasonOneTurn(ctx context.Context, req TurnRequest)
 	}
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
-		maxTokens = 900
+		maxTokens = 2048
 	}
 
 	// KV-cache optimization (Manus): static SystemPrompt first, then volatile
@@ -88,9 +92,10 @@ func (r *OpenAITurnReasoner) ReasonOneTurn(ctx context.Context, req TurnRequest)
 	}
 	for _, m := range req.Messages {
 		cm := chatMsg{
-			Role:       m.Role,
-			Content:    m.Content,
-			ToolCallID: m.ToolCallID,
+			Role:         m.Role,
+			Content:      m.Content,
+			ToolCallID:   m.ToolCallID,
+			ExtraContent: m.ExtraContent,
 		}
 		for _, tc := range m.ToolCalls {
 			raw := tc.RawArgs
@@ -103,6 +108,7 @@ func (r *OpenAITurnReasoner) ReasonOneTurn(ctx context.Context, req TurnRequest)
 			wtc.Type = "function"
 			wtc.Function.Name = tc.Name
 			wtc.Function.Arguments = raw
+			wtc.ExtraContent = tc.ExtraContent
 			cm.ToolCalls = append(cm.ToolCalls, wtc)
 		}
 		wireMsgs = append(wireMsgs, cm)
@@ -142,7 +148,7 @@ func (r *OpenAITurnReasoner) ReasonOneTurn(ctx context.Context, req TurnRequest)
 		return TurnResponse{}, &HTTPError{
 			StatusCode: resp.StatusCode,
 			Body:       clip(string(rawResp), 240),
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), string(rawResp)),
 		}
 	}
 
@@ -173,26 +179,33 @@ func (r *OpenAITurnReasoner) ReasonOneTurn(ctx context.Context, req TurnRequest)
 			_ = json.Unmarshal([]byte(wtc.Function.Arguments), &args)
 		}
 		out.ToolCalls = append(out.ToolCalls, ToolCall{
-			ID:      id,
-			Name:    wtc.Function.Name,
-			Args:    args,
-			RawArgs: wtc.Function.Arguments,
+			ID:           id,
+			Name:         wtc.Function.Name,
+			Args:         args,
+			RawArgs:      wtc.Function.Arguments,
+			ExtraContent: wtc.ExtraContent,
 		})
 	}
 	return out, nil
 }
 
-func parseRetryAfter(h string) time.Duration {
+var reBodyRetryDelay = regexp.MustCompile(`(?i)(?:retry\s+in\s+|"retryDelay"\s*:\s*")(\d+(?:\.\d+)?)s`)
+
+func parseRetryAfter(h, body string) time.Duration {
 	h = strings.TrimSpace(h)
-	if h == "" {
-		return 0
+	if h != "" {
+		if secs, err := strconv.Atoi(h); err == nil && secs > 0 {
+			return min(time.Duration(secs)*time.Second, 60*time.Second)
+		}
+		if t, err := http.ParseTime(h); err == nil {
+			if d := time.Until(t); d > 0 {
+				return min(d, 60*time.Second)
+			}
+		}
 	}
-	if secs, err := strconv.Atoi(h); err == nil && secs > 0 {
-		return min(time.Duration(secs)*time.Second, 60*time.Second)
-	}
-	if t, err := http.ParseTime(h); err == nil {
-		if d := time.Until(t); d > 0 {
-			return min(d, 60*time.Second)
+	if m := reBodyRetryDelay.FindStringSubmatch(body); len(m) == 2 {
+		if secs, err := strconv.ParseFloat(m[1], 64); err == nil && secs > 0 {
+			return min(time.Duration(secs*float64(time.Second))+500*time.Millisecond, 60*time.Second)
 		}
 	}
 	return 0

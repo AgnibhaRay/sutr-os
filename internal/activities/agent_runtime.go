@@ -68,7 +68,7 @@ func (a *Activities) LoadAgentContext(ctx context.Context, in LoadContextInput) 
 		})
 		if t, err := a.Store.GetTenant(ctx, in.TenantID); err == nil {
 			p = t.Policy
-			fmt.Fprintf(&sb, "\n<factory_policy name=%q auto_pay_limit=%s auto_po_limit=%s max_rework_pct=%.1f/>\n",
+			fmt.Fprintf(&sb, "\n<factory_policy name=%q default_supplier=\"Surat Textile Mills\" auto_pay_limit=%s auto_po_limit=%s max_rework_pct=%.1f/>\n",
 				t.Name, domain.Rupees(p.AutoPayLimitPaise), domain.Rupees(p.EffectiveAutonomy().MaxAutoPOPaise), p.EffectiveAutonomy().MaxAutoReworkPct)
 		}
 		if snap, err := a.Store.FactorySnapshot(ctx, in.TenantID); err == nil {

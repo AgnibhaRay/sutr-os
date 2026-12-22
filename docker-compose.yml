@@ -1,0 +1,80 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: kedon
+      POSTGRES_PASSWORD: kedon
+      POSTGRES_DB: kedon
+    ports:
+      - "5433:5432"
+    volumes:
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kedon -d kedon"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  temporal:
+    image: temporalio/temporal:latest
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--ui-ip", "0.0.0.0", "--db-filename", "/data/temporal.db"]
+    ports:
+      - "7233:7233"   # gRPC frontend
+      - "8233:8233"   # Temporal Web UI
+    volumes:
+      - temporaldata:/data
+    user: "0:0"
+
+  # Zero-install full stack: `docker compose --profile full up --build`
+  api:
+    build: .
+    profiles: ["full", "demo"]
+    entrypoint: ["/usr/local/bin/api"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://kedon:kedon@postgres:5432/kedon?sslmode=disable
+      TEMPORAL_ADDRESS: temporal:7233
+      HTTP_ADDR: ":8080"
+      KEDON_LLM_API_KEY: ${KEDON_LLM_API_KEY:-}
+      KEDON_LLM_BASE_URL: ${KEDON_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
+      KEDON_LLM_MODEL: ${KEDON_LLM_MODEL:-gemini-2.5-flash}
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+  worker:
+    build: .
+    profiles: ["full", "demo"]
+    entrypoint: ["/usr/local/bin/worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://kedon:kedon@postgres:5432/kedon?sslmode=disable
+      TEMPORAL_ADDRESS: temporal:7233
+      KEDON_CHAOS_CRASH_AFTER_TRANSFER: ${KEDON_CHAOS_CRASH_AFTER_TRANSFER:-false}
+      KEDON_LLM_API_KEY: ${KEDON_LLM_API_KEY:-}
+      KEDON_LLM_BASE_URL: ${KEDON_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
+      KEDON_LLM_MODEL: ${KEDON_LLM_MODEL:-gemini-2.5-flash}
+    restart: unless-stopped
+
+  # Full animated demo with zero Go installed: `docker compose --profile demo up --build`
+  sim:
+    build: .
+    profiles: ["demo"]
+    entrypoint: ["/usr/local/bin/sim", "-api", "http://api:8080", "-order"]
+    depends_on:
+      - api
+      - worker
+    restart: on-failure
+
+volumes:
+  pgdata:
+  temporaldata:

@@ -1,0 +1,162 @@
+package activities
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/AryaMajumder38/kedon-agent/internal/domain"
+	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/kedon-agent/internal/llm"
+)
+
+// ExtractMessage runs the LLM layer. As an activity, a flaky model API gets
+// retries, and the result is recorded in workflow history so a replay never
+// calls (or pays for) the model again.
+func (a *Activities) ExtractMessage(ctx context.Context, in ExtractInput) (llm.Extraction, error) {
+	e, err := a.Extractor.Extract(ctx, in.Text)
+	if err != nil {
+		return e, err
+	}
+	_ = a.Store.UpdateInbox(ctx, in.TenantID, in.ExternalID, "EXTRACTED", e)
+	return e, nil
+}
+
+// ResolveMessage grounds the extraction against the ledger: which lot, which
+// order, which workflow. Fields the ledger cannot confirm lower confidence.
+func (a *Activities) ResolveMessage(ctx context.Context, in ResolveInput) (Route, error) {
+	e := in.Extraction
+	route, err := a.resolve(ctx, in, e)
+	if err != nil {
+		return route, err
+	}
+	_ = a.Store.UpdateInbox(ctx, in.TenantID, in.ExternalID, strings.ToUpper(route.Action), map[string]any{"extraction": e, "route": route})
+	_ = a.Store.RecordEvent(ctx, ledger.Event{TenantID: in.TenantID, OrderID: route.OrderID, Agent: domain.AgentInbox,
+		Kind: "message_read", Message: fmt.Sprintf("Read %q from %s → %s. %s", truncate(in.Text, 90), in.Sender, route.Action, route.Reason),
+		Data: e, DedupeKey: "inbox:" + in.ExternalID})
+	return route, nil
+}
+
+func (a *Activities) resolve(ctx context.Context, in ResolveInput, e llm.Extraction) (Route, error) {
+	switch e.Intent {
+	case llm.IntentLotReturn, llm.IntentVendorBill:
+		lot, conf, why, err := a.findLot(ctx, in.TenantID, e)
+		if err != nil {
+			return Route{}, err
+		}
+		if lot == nil {
+			return Route{Action: RouteUnroutable, Reason: why}, nil
+		}
+		if e.Intent == llm.IntentLotReturn {
+			if lot.Status != domain.LotIssued && lot.Status != domain.LotLate {
+				return Route{Action: RouteNote, OrderID: lot.OrderID, Reason: "lot " + lot.LotCode + " is already closed"}, nil
+			}
+			c := minF(e.Overall, conf)
+			return Route{Action: RouteLotReturn, WorkflowID: lot.WorkflowID, OrderID: lot.OrderID, Reason: why,
+				Return: &domain.LotReturn{IdempotencyKey: "msg:" + in.ExternalID, LotCode: lot.LotCode, ChallanNo: e.ChallanNo,
+					ReturnedUnits: e.ReturnedUnits, RejectedUnits: e.RejectedUnits, Source: "whatsapp_text",
+					Confidence: c, RawText: in.Text}}, nil
+		}
+		if lot.Status == domain.LotIssued || lot.Status == domain.LotLate {
+			return Route{Action: RouteNote, OrderID: lot.OrderID,
+				Reason: "bill noted; lot " + lot.LotCode + " is still open, Kedon pays automatically when it closes"}, nil
+		}
+		t, err := a.Store.GetTenant(ctx, in.TenantID)
+		if err != nil {
+			return Route{}, err
+		}
+		_, phone, _ := a.Store.KarigarContact(ctx, in.TenantID, lot.KarigarID)
+		return Route{Action: RouteVendorBill, OrderID: lot.OrderID, Policy: &t.Policy, Reason: why,
+			WorkflowID: "pay:" + lot.LotID + ":bill:" + in.ExternalID,
+			Payment: &PaymentRequest{TenantID: in.TenantID, OrderID: lot.OrderID, LotID: lot.LotID, LotCode: lot.LotCode,
+				KarigarID: lot.KarigarID, KarigarName: lot.KarigarName, KarigarPhone: phone, Stage: lot.Stage,
+				ChallanNo: e.ChallanNo, AmountPaise: e.AmountPaise, IdempotencyKey: "bill:" + in.ExternalID, Source: "vendor_bill"}}, nil
+
+	case llm.IntentDeliveryConfirmed:
+		if e.OrderCode == "" {
+			return Route{Action: RouteUnroutable, Reason: "delivery message without an order code"}, nil
+		}
+		o, err := a.Store.GetOrderByCode(ctx, in.TenantID, e.OrderCode)
+		if errors.Is(err, ledger.ErrNotFound) {
+			return Route{Action: RouteUnroutable, Reason: "unknown order " + e.OrderCode}, nil
+		}
+		if err != nil {
+			return Route{}, err
+		}
+		recv := e.ReceivedBy
+		if recv == "" {
+			recv = in.Sender
+		}
+		return Route{Action: RouteDelivery, WorkflowID: "dispatch:" + o.ID, OrderID: o.ID, Reason: "matched order " + o.Code,
+			Delivery: &domain.DeliveryConfirmation{IdempotencyKey: "msg:" + in.ExternalID, ReceivedBy: recv, Proof: in.Text}}, nil
+	}
+	return Route{Action: RouteUnroutable, Reason: "could not understand the message"}, nil
+}
+
+// findLot resolves a lot by explicit code, or by karigar name if they have exactly one open lot.
+func (a *Activities) findLot(ctx context.Context, tenantID string, e llm.Extraction) (*ledger.LotRef, float64, string, error) {
+	if e.LotCode != "" {
+		lot, err := a.Store.FindLot(ctx, tenantID, e.LotCode)
+		if errors.Is(err, ledger.ErrNotFound) {
+			return nil, 0, "no lot " + e.LotCode + " in the ledger", nil
+		}
+		if err != nil {
+			return nil, 0, "", err
+		}
+		conf := 1.0
+		if e.KarigarName != "" && !nameMatches(lot.KarigarName, e.KarigarName) {
+			conf = 0.5 // message says Rafiq, ledger says the lot is Salma's: ask a human
+			return &lot, conf, fmt.Sprintf("lot %s belongs to %s, but message names %s", lot.LotCode, lot.KarigarName, e.KarigarName), nil
+		}
+		return &lot, conf, "matched lot " + lot.LotCode + " (" + lot.KarigarName + ")", nil
+	}
+	if e.KarigarName == "" {
+		return nil, 0, "no lot code or karigar name in message", nil
+	}
+	lot, n, err := a.Store.FindOpenLotByKarigar(ctx, tenantID, strings.Fields(e.KarigarName)[0])
+	if err != nil {
+		return nil, 0, "", err
+	}
+	switch n {
+	case 0:
+		return nil, 0, e.KarigarName + " has no open lots", nil
+	case 1:
+		return &lot, 0.85, "inferred lot " + lot.LotCode + " (only open lot for " + lot.KarigarName + ")", nil
+	default:
+		return &lot, 0.4, fmt.Sprintf("%s has %d open lots; guessed %s", lot.KarigarName, n, lot.LotCode), nil
+	}
+}
+
+// nameMatches is true if any word of the spoken name appears in the ledger name.
+func nameMatches(ledgerName, spoken string) bool {
+	l := strings.ToLower(ledgerName)
+	for _, w := range strings.Fields(strings.ToLower(spoken)) {
+		if len(w) >= 3 && strings.Contains(l, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func minF(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+func titleCase(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}

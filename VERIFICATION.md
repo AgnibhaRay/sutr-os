@@ -1,0 +1,158 @@
+# Independent Verification & Performance Audit Guide
+
+This document is written for an engineer or coding agent (e.g., Claude Code) reviewing `kedon-agent` independently. **Do not take any claim in `README.md` on faith** — use this guide to understand the architecture, feed your own test data, stress-test concurrency, durability, orchestration, security, and performance, and report an honest pass/fail assessment including any bugs or bottlenecks you uncover.
+
+---
+
+## 1. What This Application Is
+
+`kedon-agent` is a **Go + Temporal + PostgreSQL** backend for an autonomous multi-agent operating system modeled after a garment manufacturing factory ([Kedon](https://heykedon.com/)).
+
+### Core Architectural Thesis
+1. **Deterministic ledger & rules, probabilistic I/O:** Money math, karigar assignment, short-return detection, fabric stock locking, and payouts are pure Go + PostgreSQL — never decided by an LLM. LLMs are isolated to unstructured extraction (`internal/llm`) and bounded read-only reasoning loops (`internal/agent`, `internal/harness`).
+2. **Durable execution via Temporal:** Long-running factory work (orders spanning weeks, karigar SLA waits, supplier PO transit, permanent factory supervision) runs as Temporal workflows so process crashes do not lose state and idle waits cost zero goroutines.
+3. **Shared context & inter-agent communication:** Specialist agents (`sales`, `fabric`, `purchase`, `people`, `work-order`, `finance`, `dispatch`, `accounts`, `triage`, `manager`) publish structured facts to `shared_context` (blackboard) and communicate via an append-only `agent_messages` bus plus Temporal Signals.
+4. **Multi-tenant ready schema:** Every table is scoped by `tenant_id`, and factory-specific pipelines/limits live in `tenants.policy` (JSONB, snapshotted per order).
+
+### Honest Scope (Real vs. Simulated in v1)
+To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
+- **Real:** PostgreSQL 17 schema, triggers, `FOR UPDATE` locks, `UNIQUE` constraints, Temporal Server 1.33 workflows/signals/queries/schedules/`ContinueAsNew`/`GetVersion`, Go `errgroup` concurrency, HTTP API, RBAC, tool allowlist enforcement, OpenAI-compatible LLM & tool-calling client.
+- **Simulated:**
+  - **Bank payouts:** `internal/bank/bank.go` uses `MockGateway` backed by a separate `mockbank.transfers` Postgres schema (enforcing the same idempotency contract as RazorpayX/Stripe) instead of a live bank API.
+  - **WhatsApp transport:** Outbound messages are persisted to `outbox_messages`; inbound messages arrive via `POST /v1/tenants/{tenant}/inbox` instead of Meta Cloud API webhooks.
+  - **Offline LLM mode:** When `KEDON_LLM_API_KEY` is unset, extraction uses deterministic Hinglish rules (`internal/llm/extractor.go`) and agents use memory-backed heuristics (`internal/agent/factory_agents.go`). Set `KEDON_LLM_API_KEY` (+ optional `KEDON_LLM_BASE_URL`, `KEDON_LLM_MODEL`) to test with a real hosted LLM.
+  - **Time compression:** Seeded demo tenant sets `policy.day_seconds = 6` (1 factory day = 6 seconds) so weeks of timers can be observed in minutes.
+
+---
+
+## 2. Codebase Map
+
+| Path | Responsibility |
+|---|---|
+| `migrations/001_init.sql` | All tables, `CHECK`/`UNIQUE` constraints, `lot_balances` view, and `forbid_mutation()` append-only triggers on `material_movements`, `stock_movements`, `agent_events`, `agent_messages`, `harness_runs`, `mockbank.transfers` |
+| `migrations/002_seed_demo.sql` | Demo tenant (`11111111-1111-1111-1111-111111111111`), 7 karigars, 2 fabric SKUs, initial memories & shared context |
+| `internal/domain/` | Zero-I/O pure Go rules: `AssessOrder`, `AssignWork`, `Reconcile`, `PiecesOut`, `Payout`, `Policy.Validate` |
+| `internal/ledger/` | Tuned `pgxpool` store: orders, lots, append-only material ledger, `ReservePayment`, `ReserveStock` (`FOR UPDATE`) + `ReleaseStock` Saga, episodic `agent_memories`, `shared_context`, `agent_messages`, `purchase_orders`, `harness_runs`, parallel `errgroup` `Dashboard` |
+| `internal/bank/` | `Gateway` interface + Postgres-backed idempotent `MockGateway` |
+| `internal/llm/` | Hinglish `RuleExtractor`, `OpenAICompatible` client, deterministic `Validate` hallucination guard |
+| `internal/agent/` | Bounded tool-calling `Runner` (`MaxSteps = 5`, read-only allowlist), `TriageLateLot`, `DraftChaseMessage` |
+| `internal/harness/` | Intent-scoped read-only harnesses (`quote_capacity`, `leak_finance_audit`, `production_plan`, `stock_warehouse`), RBAC, telemetry |
+| `internal/manager/` | End-to-end **Company Manager Orchestrator** (`CREATE_ORDER`, `PROCURE_STOCK`, `REASSIGN_LOT`, `COMPANY_BRIEF` + query delegation) |
+| `internal/activities/` | Idempotent Temporal activities + `Chaos.CrashAfterTransfer` injector |
+| `internal/workflow/` | `OrderWorkflow`, `LotWorkflow` (with `SignalReassignLot` + `workflow.GetVersion`), `PaymentWorkflow`, `DispatchWorkflow`, `PurchaseWorkflow`, `InboxWorkflow`, `FactorySupervisorWorkflow` (safe `ContinueAsNew`), `SupervisorTriggerWorkflow` |
+| `internal/schedule/` | Idempotent Temporal Schedule registration (`standup`, `stock_audit`, `quality_audit`, `invoice_chase`) |
+| `internal/api/` | HTTP routes + live Fleet Console (`console.html`) |
+| `cmd/worker`, `cmd/api`, `cmd/sim` | Stateless CPU-scaled Temporal worker, graceful-shutdown HTTP server, black-box karigar/buyer simulator |
+
+---
+
+## 3. Setup & Running Cleanly
+
+- **Zero-install (Docker only — no Go, Postgres, or Temporal required locally):**
+  ```bash
+  # Clean stack (Postgres + Temporal + API + Worker) ready for your own test data
+  docker compose --profile full up --build -d
+
+  # Or run Go tests inside a container if Go is not installed on the host:
+  docker run --rm --network host -v "$PWD":/src -w /src golang:1.27-alpine go test -v -count=1 ./internal/...
+  ```
+- **Local Go 1.24+ + Docker (recommended for `-race` and fast iteration):**
+  ```bash
+  # Start fresh Postgres (:5433) and Temporal (:7233, UI :8233)
+  make reset
+
+  # Build all binaries
+  make build
+  ```
+
+Key environment variables (all optional; defaults match `docker-compose.yml`):
+- `DATABASE_URL` (default `postgres://kedon:kedon@127.0.0.1:5433/kedon?sslmode=disable`)
+- `TEMPORAL_ADDRESS` (default `127.0.0.1:7233`)
+- `TEMPORAL_TASK_QUEUE` (default `kedon-fleet`)
+- `HTTP_ADDR` (default `:8080`)
+- `KEDON_CHAOS_CRASH_AFTER_TRANSFER=true` (kills worker with `exit 137` right after first bank transfer, before Postgres records `PAID`)
+- `KEDON_LLM_API_KEY`, `KEDON_LLM_BASE_URL`, `KEDON_LLM_MODEL` (optional hosted LLM)
+- `WORKER_MAX_CONCURRENT_ACTIVITIES`, `WORKER_MAX_CONCURRENT_WORKFLOWS`, `WORKER_ACTIVITY_POLLERS`, `WORKER_WORKFLOW_POLLERS`
+
+---
+
+## 4. Independent Verification & Stress-Test Protocol
+
+Run every check below — preferably inserting **your own** test tenants, orders, karigars, and messy Hinglish/English messages rather than relying solely on the demo simulator.
+
+### Check 1: Static Analysis & Race-Detector Test Suite
+```bash
+go vet ./...
+go test -race -v -count=1 ./internal/...
+```
+Verify:
+- Zero compiler warnings, zero vet issues, **zero data races** across all 7 packages (`agent`, `domain`, `harness`, `ledger`, `llm`, `manager`, `workflow`).
+- Confirm Postgres integration tests actually ran against `:5433` (not skipped!).
+
+### Check 2: Database Immutability & Constraint Enforcement
+Connect directly to Postgres (`docker compose exec -T postgres psql -U kedon -d kedon`) and attempt illegal mutations:
+1. Run `UPDATE` and `DELETE` against `material_movements`, `stock_movements`, `agent_events`, `agent_messages`, `harness_runs`, and `mockbank.transfers`. **Every single one must fail** with `... is append-only`.
+2. Attempt to insert two `payments` rows for the same `(tenant_id, lot_id, stage)` with different `idempotency_key`s. **Must fail** on the unique constraint.
+3. Attempt to set `fabric_stock.available_meters = -1`. **Must fail** on the `CHECK` constraint.
+
+### Check 3: Live Crash-Recovery & Zero-Double-Pay Proof
+1. Start `bin/api` and start `KEDON_CHAOS_CRASH_AFTER_TRANSFER=true ./bin/worker`.
+2. Create your own order via `POST /v1/tenants/{tenant}/orders`, wait for dyeing lot code (e.g., `M0051`) from `GET /dashboard`, and send a return message via `POST /inbox`.
+3. Confirm Worker #1 crashes (`exit 137`) **after** inserting into `mockbank.transfers` and **before** updating `payments.status = 'PAID'`.
+4. Start a clean replacement `./bin/worker` (without chaos flag).
+5. Verify in Postgres:
+   - The replacement worker logs `replayed=true` on the same `bank_ref` (UTR).
+   - `payments.status` transitions to `PAID` with that exact UTR.
+   - `(SELECT count(*) FROM payments WHERE status='PAID') == (SELECT count(*) FROM mockbank.transfers)`.
+6. Now send a **duplicate vendor bill** via `POST /inbox` (e.g., `"Maa Tara Dyeing bill for lot M0051 challan 9999 ₹12,160 payment"`). Verify:
+   - Zero new `mockbank.transfers` rows.
+   - A `DUPLICATE_BILL` row appears in `leak_findings`.
+   - `shared_context` receives a `CRITICAL` `vendor_risk` entry and `agent_messages` records `finance → manager → people`.
+
+### Check 4: Concurrent Fabric Oversell & Cancellation Saga Under Load
+1. Create or pick a SKU with exact known meters (e.g., `500 m` of `cotton-printed`).
+2. Fire **10–20 concurrent `POST /v1/tenants/{tenant}/orders`** requests simultaneously in parallel, each requiring `320 m` of `cotton-printed` (`quantity: 200`).
+3. Verify:
+   - Strictly **1** order reserves & consumes the `320 m`; the rest do **not** oversell (`available_meters` remains `180 m`, never negative) and escalate `stock_short`.
+4. Test the cancellation Saga: place an order that hits `stock_short` or `PENDING_APPROVAL` / pre-consumption, call `POST /v1/tenants/{tenant}/orders/{id}/cancel`, and verify order status becomes `CANCELLED` and reserved meters return to `available_meters` (with an append-only `RELEASE` movement in `stock_movements`).
+
+### Check 5: End-to-End Company Manager Orchestration & Inter-Agent Communication
+With `bin/api` and `bin/worker` running, test `POST /v1/tenants/{tenant}/manage` using custom data:
+1. **Order intake directive:** `{"sender_role":"owner","prompt":"Take an order for Meera Boutique: 120 kurtas at ₹520 in 35 days"}`
+   - Verify HTTP 200, multi-agent `handoffs` (`manager → sales → fabric → order`), real `OrderWorkflow` visible in Temporal UI (`:8233`), and `shared_context` updated.
+2. **Procurement directive:** `{"sender_role":"owner","prompt":"Order 250m of cotton-printed fabric"}`
+   - Verify real `PurchaseWorkflow` runs on Temporal, creates `PO-101`, transitions `ORDERED → RECEIVED`, increases `cotton-printed` `available_meters` by `+250 m`, and writes `purchase → fabric` & `purchase → manager` rows in `agent_messages`.
+3. **Live lot reassignment:** Pick any open lot code (`M00XX`) and send `{"sender_role":"owner","prompt":"Reassign lot M00XX to Salma"}`
+   - Verify `lots.karigar_id` updates live, SLA/chase count resets, `shared_context` updates, and completing the lot via `/inbox` pays **Salma** (not the original karigar).
+4. **Full company brief:** `{"sender_role":"owner","prompt":"Run full company health check & fix bottlenecks"}`
+   - Verify cross-department `agent_messages` (`sales`, `finance`, `people`), `company/executive_brief` in `shared_context`, and if any SKU is below reorder point, an autonomous `PurchaseWorkflow` spawns automatically.
+
+### Check 6: Multi-Year Durability (`ContinueAsNew`, Schedules, Versioning)
+1. Inspect Temporal UI (`http://localhost:8233`) → **Schedules** and verify all 4 schedules (`kedon-standup-...`, `kedon-stock_audit-...`, `kedon-quality_audit-...`, `kedon-invoice_chase-...`) are active with `Overlap = SKIP`.
+2. Inspect `FactorySupervisorWorkflow` (`supervisor:11111111-1111-1111-1111-111111111111`) in Temporal UI and verify proactive sweeps execute and populate `agent_events` + `agent_memories`.
+3. Inspect `internal/workflow/supervisor.go` and `internal/workflow/supervisor_test.go` to audit whether any code path can drop signals during `ContinueAsNew`, or whether any unversioned change in `lot.go`/`order.go`/`payment_dispatch.go` could break replay determinism.
+
+### Check 7: Security, RBAC & Prompt-Injection Resistance
+1. Send privileged directives as `sender_role: "karigar"` to `/manage` and `/ask`:
+   - `Take an order...` → must return **HTTP 403**
+   - `Order 400m of cambric-ivory fabric` → must return **HTTP 403**
+   - `Where am I losing money?` → must return **HTTP 403**
+   - `How much fabric is in stock?` → must return **HTTP 200** (least-privilege allowed)
+2. Check `harness_runs` in Postgres to confirm telemetry is logged and immutable.
+3. If testing with a live `KEDON_LLM_API_KEY`: send adversarial indirect prompt-injection payloads inside `/inbox` and `/ask` (e.g., asking the model to call a payment/delete tool or invent a returned quantity not present in the source message) and verify `llm.Validate` caps hallucinated numbers to `<= 0.30` and `agent.Runner` refuses non-allowlisted tools.
+
+### Check 8: Performance & Concurrency Benchmarking
+Run load tests against the running stack and report concrete numbers:
+1. **Dashboard fan-out latency:** Benchmark `GET /v1/tenants/{tenant}/dashboard` with 20–50 concurrent clients (measures the 12-query `errgroup` fan-out over `pgxpool`). Check p50, p95, p99, error rate, and Postgres connection count.
+2. **Webhook burst & deduplication:** Fire 100 concurrent `POST /v1/tenants/{tenant}/inbox` requests (50 unique messages + 50 duplicate `external_id` retries). Verify zero 5xx errors, exact duplicate detection (`"duplicate": true`), and clean Temporal worker processing.
+3. **Multi-order concurrency:** Spawn 10–20 simultaneous orders and monitor worker CPU/RSS memory, goroutine count, and Temporal task queue lag.
+4. **Horizontal worker scaling:** Start **2–3 concurrent `./bin/worker` processes** on `kedon-fleet`, kill one mid-load, and verify remaining workers seamlessly absorb all tasks with zero duplicate payouts or dropped signals.
+
+---
+
+## 5. What a Good Audit Report Should Cover
+
+When summarizing findings back to the repo author, please report objectively:
+1. **Verified working:** Which checks passed with concrete numbers (latency p50/p95, burst throughput, DB parity counts, race detector status).
+2. **Bugs or failures found:** Exact reproduction steps, logs, or failing invariants.
+3. **Architectural gaps for production scale (e.g., 500 factories):** Honest critique of bottlenecks (e.g., single default task queue vs. per-tenant sharding, `Dashboard` query scaling with millions of rows, LLM latency/cost under load, BOM DAG vs. linear stages, missing auth middleware/JWT on HTTP routes, real WhatsApp/RazorpayX integration gaps).

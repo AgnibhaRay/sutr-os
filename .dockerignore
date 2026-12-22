@@ -1,0 +1,5 @@
+.git/
+bin/
+*.log
+.DS_Store
+.env

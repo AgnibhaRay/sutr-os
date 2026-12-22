@@ -1,0 +1,73 @@
+package llm
+
+import (
+	"context"
+	"testing"
+)
+
+func TestRuleExtractor_Hinglish(t *testing.T) {
+	tests := []struct {
+		text                string
+		intent              Intent
+		lot, order, challan string
+		returned, rejected  float64
+		amount              int64
+		autonomous          bool // overall confidence >= 0.8
+	}{
+		{text: "Rafiq ne M0052 ke 110 kurte wapas diye", intent: IntentLotReturn, lot: "M0052", returned: 110, autonomous: true},
+		{text: "Salma ne M0053 ke 88 kurte wapas diye, 2 kharab", intent: IntentLotReturn, lot: "M0053", returned: 88, rejected: 2, autonomous: true},
+		{text: "Maa Tara Dyeing: lot M0051 ka 316.00 m kapda dye hoke wapas bhej diya, challan 2241",
+			intent: IntentLotReturn, lot: "M0051", challan: "2241", returned: 316, autonomous: true},
+		{text: "Nasreen: M0057 wapas bhej diya, 92 ke aas paas", intent: IntentLotReturn, lot: "M0057", returned: 92, autonomous: false},
+		{text: "Maa Tara Dyeing ka bill: lot M0051 dyeing, challan 2241, ₹12,160 payment kar dijiye",
+			intent: IntentVendorBill, lot: "M0051", challan: "2241", amount: 12_160_00, autonomous: true},
+		{text: "K1001 ka maal mil gaya, sab theek hai", intent: IntentDeliveryConfirmed, order: "K1001", autonomous: true},
+		{text: "Rafiq ne kuch kurte wapas diye", intent: IntentLotReturn, autonomous: false},
+		{text: "kal baat karte hain", intent: IntentUnknown, autonomous: false},
+	}
+	for _, tc := range tests {
+		e, err := RuleExtractor{}.Extract(context.Background(), tc.text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.Intent != tc.intent || e.LotCode != tc.lot || e.OrderCode != tc.order || e.ChallanNo != tc.challan ||
+			e.ReturnedUnits != tc.returned || e.RejectedUnits != tc.rejected || e.AmountPaise != tc.amount {
+			t.Errorf("%q\n got %+v", tc.text, e)
+		}
+		if got := e.Overall >= 0.8; got != tc.autonomous {
+			t.Errorf("%q: overall=%.2f, autonomous=%v want %v", tc.text, e.Overall, got, tc.autonomous)
+		}
+	}
+}
+
+func TestValidate_HallucinationGuard(t *testing.T) {
+	// A model "reads" 120 kurtas from a message that says 110: confidence is capped
+	// so the Work-order agent will ask the owner instead of recording a fake number.
+	e := Extraction{Intent: IntentLotReturn, LotCode: "M0052", ReturnedUnits: 120,
+		Confidence: map[string]float64{"intent": 0.99, "lot": 0.99, "returned_units": 0.98}}
+	got := Validate(e, "Rafiq ne M0052 ke 110 kurte wapas diye")
+	if got.Overall > 0.3 {
+		t.Fatalf("invented number must cap confidence, got overall %.2f", got.Overall)
+	}
+	e.ReturnedUnits = 110
+	if got := Validate(e, "Rafiq ne M0052 ke 110 kurte wapas diye"); got.Overall < 0.98 {
+		t.Fatalf("grounded number keeps confidence, got %.2f", got.Overall)
+	}
+	e.LotCode = "M9999"
+	if got := Validate(e, "Rafiq ne M0052 ke 110 kurte wapas diye"); got.Overall > 0.3 {
+		t.Fatalf("invented lot code must cap confidence, got %.2f", got.Overall)
+	}
+}
+
+type failing struct{}
+
+func (failing) Extract(context.Context, string) (Extraction, error) {
+	return Extraction{}, context.DeadlineExceeded
+}
+
+func TestChain_FallsBackWhenModelIsDown(t *testing.T) {
+	e, err := Chain{Primary: failing{}, Fallback: RuleExtractor{}}.Extract(context.Background(), "Rafiq ne M0052 ke 110 kurte wapas diye")
+	if err != nil || e.Extractor != "rules" || e.ReturnedUnits != 110 {
+		t.Fatalf("expected rule fallback, got %+v %v", e, err)
+	}
+}

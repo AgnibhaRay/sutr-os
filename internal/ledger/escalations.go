@@ -111,6 +111,16 @@ func (s *Store) ListEscalations(ctx context.Context, tenantID string, openOnly b
 	return pgx.CollectRows(rows, scanEscalation)
 }
 
+// ListEscalationsByWorkflow returns all HITL escalations (open and resolved)
+// raised by a specific agent workflow execution.
+func (s *Store) ListEscalationsByWorkflow(ctx context.Context, tenantID, workflowID string) ([]Escalation, error) {
+	rows, err := s.Pool.Query(ctx, escSelect+` WHERE e.tenant_id = $1 AND e.workflow_id = $2 ORDER BY e.created_at ASC`, tenantID, workflowID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanEscalation)
+}
+
 const escSelect = `SELECT e.id, e.tenant_id, COALESCE(e.order_id::text,''), COALESCE(o.order_code,''), e.workflow_id,
 	e.agent, e.kind, e.question, e.options, e.context, e.status, COALESCE(e.decision,''), COALESCE(e.note,''), e.created_at
 	FROM escalations e LEFT JOIN orders o ON o.id = e.order_id`

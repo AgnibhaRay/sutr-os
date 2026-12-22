@@ -37,7 +37,7 @@ import (
 	"github.com/AryaMajumder38/kedon-agent/internal/workflow"
 )
 
-//go:embed console.html
+//go:embed console.html agents.html
 var consoleFS embed.FS
 
 const maxRequestBodyBytes = 1 << 20 // 1 MiB DoS cap on all POST payloads
@@ -105,7 +105,12 @@ func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		b, _ := consoleFS.ReadFile("console.html")
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		setHTMLSecurityHeaders(w)
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("GET /agents", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := consoleFS.ReadFile("agents.html")
+		setHTMLSecurityHeaders(w)
 		_, _ = w.Write(b)
 	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"ok": "true"}) })
@@ -118,8 +123,12 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /v1/tenants/{tenant}/manage", s.auth(s.manage))
 	mux.HandleFunc("POST /v1/tenants/{tenant}/agents/run", s.auth(s.runAgent))
 	mux.HandleFunc("POST /v1/tenants/{tenant}/agents/manager/goal", s.auth(s.sendPersistentManagerGoal))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-specs", s.auth(s.agentSpecs))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-stream", s.auth(s.streamFleetSessions))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-sessions", s.auth(s.listAgentSessions))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-sessions/{id}", s.auth(s.getAgentSession))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-sessions/{id}/events", s.auth(s.getAgentSessionEvents))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-sessions/{id}/stream", s.auth(s.streamAgentSessionEvents))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/tool-executions", s.auth(s.listToolExecutions))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/context", s.auth(s.listContext))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-messages", s.auth(s.listAgentMessages))
@@ -816,8 +825,16 @@ func verifyHMAC256(body []byte, sigHeader, secret string) bool {
 	return hmac.Equal([]byte(sigHeader), []byte(expected))
 }
 
+func setHTMLSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	w.Header().Set("X-Frame-Options", "DENY")
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }

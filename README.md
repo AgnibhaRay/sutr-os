@@ -23,6 +23,7 @@ make demo
 ```
 
 Then open:
+- **Agent Harness Session UI (Live SSE, Turns, Tool Policies & Sub-Agents):** `http://localhost:8080/agents`
 - **Owner Fleet Console:** `http://localhost:8080`
 - **Temporal Web UI:** `http://localhost:8233`
 

@@ -139,8 +139,8 @@ func (s *Store) GetAgentSession(ctx context.Context, tenantID, workflowID string
 
 // ListAgentSessions lists recent autonomous agent sessions for a factory.
 func (s *Store) ListAgentSessions(ctx context.Context, tenantID string, limit int) ([]AgentSession, error) {
-	if limit <= 0 || limit > 50 {
-		limit = 25
+	if limit <= 0 || limit > 100 {
+		limit = 50
 	}
 	rows, err := s.Pool.Query(ctx, `
 		SELECT workflow_id, tenant_id, agent_name, goal, sender_role, thread_id,
@@ -153,6 +153,39 @@ func (s *Store) ListAgentSessions(ctx context.Context, tenantID string, limit in
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[AgentSession])
+}
+
+// ListChildAgentSessions returns all sub-agent sessions spawned by parentWorkflowID.
+func (s *Store) ListChildAgentSessions(ctx context.Context, tenantID, parentWorkflowID string) ([]AgentSession, error) {
+	rows, err := s.Pool.Query(ctx, `
+		SELECT workflow_id, tenant_id, agent_name, goal, sender_role, thread_id,
+		       parent_workflow_id, delegation_depth, taint_level, status,
+		       turns, prompt_tokens, completion_tokens, total_tokens,
+		       writes_executed, hitl_approvals, rolling_summary, final_summary,
+		       created_at, updated_at
+		FROM agent_sessions
+		WHERE tenant_id = $1 AND parent_workflow_id = $2
+		ORDER BY created_at ASC`, tenantID, parentWorkflowID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[AgentSession])
+}
+
+// ListAgentTurnsRaw returns the full unmasked turn history for the Agent Harness UI inspector.
+func (s *Store) ListAgentTurnsRaw(ctx context.Context, tenantID, workflowID string, limit int) ([]AgentTurn, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.Pool.Query(ctx, `
+		SELECT id, tenant_id, workflow_id, turn_no, role, content, tool_calls_json, tool_call_id, tool_name, summary_stub, tokens, created_at
+		FROM agent_turns
+		WHERE tenant_id = $1 AND workflow_id = $2
+		ORDER BY id ASC LIMIT $3`, tenantID, workflowID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[AgentTurn])
 }
 
 // AppendAgentTurn stores one immutable turn externally in Postgres.

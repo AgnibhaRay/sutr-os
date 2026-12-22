@@ -254,6 +254,45 @@ td.r,th.r{text-align:right}
         </form>
       </section>
 
+      <section class="panel" aria-labelledby="h-auto-agents">
+        <h2 id="h-auto-agents">Autonomous Agents <span class="hint">durable Temporal ReAct loops</span></h2>
+        <form id="agent-run-form" style="display:grid;gap:8px;margin-bottom:10px">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <label>Agent persona
+              <select name="agent">
+                <option value="manager">Company Manager</option>
+                <option value="ops">Production Ops</option>
+                <option value="procurement">Procurement</option>
+                <option value="comms">Comms Negotiator</option>
+                <option value="finance">Finance Controller</option>
+              </select>
+            </label>
+            <label>Caller role
+              <select name="sender_role">
+                <option value="owner">owner</option>
+                <option value="manager">manager</option>
+                <option value="karigar">karigar (blocked)</option>
+              </select>
+            </label>
+          </div>
+          <label>Autonomous goal <input name="goal" placeholder="Audit late lots, restock short fabric, or resolve bottlenecks"></label>
+          <button class="primary" type="submit">Run Autonomous Agent</button>
+        </form>
+        <div class="ask-out" id="agent-run-out" hidden role="status"></div>
+        <div class="scroll" style="max-height:200px;margin-top:8px">
+          <table><caption class="vh">Recent autonomous agent sessions</caption>
+            <thead><tr><th scope="col">Agent</th><th scope="col">Status</th><th scope="col" class="r">Turns</th><th scope="col" class="r">Writes</th></tr></thead>
+            <tbody id="agent-sessions"></tbody>
+          </table>
+        </div>
+        <div class="scroll" style="max-height:180px;margin-top:8px">
+          <table><caption class="vh">Governed tool execution receipts</caption>
+            <thead><tr><th scope="col">Tool</th><th scope="col">Tier</th><th scope="col">Verdict</th><th scope="col">Status</th></tr></thead>
+            <tbody id="tool-execs"></tbody>
+          </table>
+        </div>
+      </section>
+
       <section class="panel" aria-labelledby="h-stock">
         <h2 id="h-stock">Warehouse stock & POs</h2>
         <table><caption class="vh">Warehouse fabric stock</caption>
@@ -449,6 +488,24 @@ function renderPayments(list) {
     : [h('tr', {}, h('td', { colspan: 4, class: 'empty' }, 'No payouts yet.'))]));
 }
 
+function renderAgentSessions(list) {
+  $('agent-sessions').replaceChildren(...(list.length ? list.map(s => h('tr', {},
+    h('td', {}, h('span', { class: `a-${s.agent_name}` }, s.agent_name)),
+    h('td', { class: 'mono' }, s.status),
+    h('td', { class: 'r mono' }, s.turns),
+    h('td', { class: 'r mono' }, s.writes_executed)))
+    : [h('tr', {}, h('td', { colspan: 4, class: 'empty' }, 'No autonomous missions yet.'))]));
+}
+
+function renderToolExecs(list) {
+  $('tool-execs').replaceChildren(...(list.length ? list.map(t => h('tr', {},
+    h('td', { class: 'mono' }, t.tool_name),
+    h('td', { class: 'mono' }, (t.risk_tier || '').replace('TIER_', 'T')),
+    h('td', { class: 'mono' }, t.policy_verdict),
+    h('td', { class: 'mono' }, t.status)))
+    : [h('tr', {}, h('td', { colspan: 4, class: 'empty' }, 'No governed tool receipts yet.'))]));
+}
+
 function renderQuick(orders) {
   const open = orders.flatMap(o => o.lots.filter(l => l.status === 'ISSUED' || l.status === 'LATE'));
   if (!changed('quick', open.map(l => l.id))) return;
@@ -492,6 +549,13 @@ async function refresh() {
     if (changed('payments', d.payments)) renderPayments(d.payments);
     renderQuick(d.orders);
     firstLoad = false;
+    Promise.all([
+      fetch(`${API}/agent-sessions`).then(x => x.ok ? x.json() : []).catch(() => []),
+      fetch(`${API}/tool-executions`).then(x => x.ok ? x.json() : []).catch(() => [])
+    ]).then(([sess, execs]) => {
+      if (changed('asess', sess)) renderAgentSessions(sess || []);
+      if (changed('texecs', execs)) renderToolExecs(execs || []);
+    });
   } catch (err) {
     $('factory').textContent = 'DISCONNECTED — is cmd/api running?';
   }
@@ -544,6 +608,34 @@ $('inbox-form').addEventListener('submit', async e => {
   const j = await r.json();
   $('inbox-status').textContent = r.ok ? (j.duplicate ? `Duplicate message ${j.external_id} ignored (idempotent).` : `Received ${j.external_id}. Inbox agent is reading it…`) : (j.error || 'Failed');
   if (r.ok && !j.duplicate) { f.text.value = ''; $('quick').value = ''; }
+  refresh();
+});
+
+$('agent-run-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = e.target, body = Object.fromEntries(new FormData(f));
+  const box = $('agent-run-out');
+  box.hidden = false;
+  box.className = 'ask-out';
+  box.replaceChildren(h('div', { class: 'hint' }, `Running durable ${body.agent} agent on Temporal…`));
+  const r = await fetch(`${API}/agents/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    box.className = 'ask-out err';
+    box.replaceChildren(h('div', {}, `Blocked (HTTP ${r.status}): ${j.error || 'Error'}`));
+    return;
+  }
+  box.replaceChildren(
+    h('p', { class: 'ask-ans' }, j.final_answer || `Session ${j.workflow_id} (${j.status})`),
+    h('div', { class: 'ask-meta mono' },
+      h('span', {}, 'agent: ', h('b', {}, j.agent_name || body.agent)),
+      h('span', {}, 'status: ', h('b', {}, j.status)),
+      j.turns != null ? h('span', {}, `turns: ${j.turns}`) : null,
+      j.writes_executed != null ? h('span', {}, `writes: ${j.writes_executed}`) : null,
+      j.tools_executed?.length ? h('span', {}, `tools: [${j.tools_executed.join(', ')}]`) : null,
+      j.blocked_tools?.length ? h('span', { class: 'blk' }, `blocked: [${j.blocked_tools.join(', ')}]`) : null
+    )
+  );
   refresh();
 });
 

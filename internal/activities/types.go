@@ -193,6 +193,7 @@ const (
 	RouteLotReturn  = "lot_return"
 	RouteVendorBill = "vendor_bill"
 	RouteDelivery   = "delivery"
+	RouteAgentComms = "agent_comms"
 	RouteNote       = "note"
 	RouteUnroutable = "unroutable"
 )

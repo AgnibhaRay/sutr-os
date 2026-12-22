@@ -2,8 +2,10 @@ package ledger_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -445,5 +447,106 @@ func TestInTenantTx_SetsTransactionLocalConfig(t *testing.T) {
 	_ = s.Pool.QueryRow(ctx, `SELECT COALESCE(current_setting('app.tenant_id', true), '')`).Scan(&outside)
 	if outside != "" {
 		t.Fatalf("app.tenant_id leaked outside transaction (unsafe for PgBouncer): %q", outside)
+	}
+}
+
+func TestCAS_SplitLotAndReassignRejectStaleVersion(t *testing.T) {
+	s := openStore(t)
+	o, lot := fixtureLot(t, s)
+	ctx := context.Background()
+
+	// Issue 100 pcs on the lot so remaining == 100.
+	if _, err := s.RecordMovements(ctx, []ledger.Movement{{
+		TenantID: demoTenant, OrderID: o.ID, LotID: lot.LotID, KarigarID: lot.KarigarID,
+		Direction: domain.MoveIssue, Unit: domain.UnitPieces, Quantity: 100, Source: "test", Confidence: 1,
+		IdempotencyKey: "cas-issue:" + lot.LotID,
+	}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	snap1, err := s.GetLotSnapshot(ctx, demoTenant, lot.LotCode)
+	if err != nil || snap1.Version != 1 || snap1.Remaining != 100 {
+		t.Fatalf("initial snapshot = %+v (%v)", snap1, err)
+	}
+
+	salma, role, err := s.FindKarigarByName(ctx, demoTenant, "Salma")
+	if err != nil || role != "tailor" {
+		t.Fatalf("find Salma: %v role=%s", err, role)
+	}
+
+	// Agent A splits 60 pcs off lot v1 -> Salma gets new lot, original bumps to v2!
+	split, err := s.SplitLotCAS(ctx, demoTenant, lot.LotCode, 1, 60, salma.ID, salma.Name, salma.Phone, "sewing machine broken", "split-key-"+lot.LotID)
+	if err != nil {
+		t.Fatalf("SplitLotCAS failed: %v", err)
+	}
+	if split.OriginalNewVersion != 2 || split.NewLot.Units != 60 || split.NewLot.KarigarName != salma.Name {
+		t.Fatalf("unexpected split result: %+v", split)
+	}
+
+	// Agent B tries to overwrite with stale expected_version=1 -> MUST return *ErrVersionConflict!
+	_, err = s.ReassignLotCAS(ctx, demoTenant, lot.LotCode, 1, salma.ID, salma.Name, salma.Phone, "stale overwrite", "stale-key-"+lot.LotID)
+	var conflict *ledger.ErrVersionConflict
+	if err == nil || !errors.As(err, &conflict) || conflict.ActualVersion != 2 {
+		t.Fatalf("expected ErrVersionConflict(actual=2), got %v", err)
+	}
+}
+
+func TestToolExecutions_IdempotencyAndTurnsObservationMasking(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	wfID := fmt.Sprintf("agent:%s:ops:test-%d", demoTenant, time.Now().UnixNano())
+
+	if err := s.UpsertAgentSession(ctx, ledger.AgentSession{
+		WorkflowID: wfID, TenantID: demoTenant, AgentName: "ops", Goal: "test masking",
+		SenderRole: "owner", Status: "RUNNING",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Claim & complete tool execution; retry with same key must short-circuit as alreadyDone.
+	idemKey := "idem-" + wfID
+	_, already, err := s.ClaimToolExecution(ctx, ledger.ToolExecution{
+		TenantID: demoTenant, WorkflowID: wfID, AgentName: "ops", TurnNo: 1, ToolCallID: "tc1",
+		ToolName: "reassign_lot_cas", RiskTier: "TIER_1_AUTO_WRITE", IdempotencyKey: idemKey,
+		ArgsHash: "abc", PolicyVerdict: "ALLOW", Status: "PENDING",
+	})
+	if err != nil || already {
+		t.Fatalf("first claim should not be alreadyDone: already=%v err=%v", already, err)
+	}
+	if err := s.CompleteToolExecution(ctx, demoTenant, idemKey, "EXECUTED", map[string]any{"ok": true}, ""); err != nil {
+		t.Fatal(err)
+	}
+	replayed, already, err := s.ClaimToolExecution(ctx, ledger.ToolExecution{
+		TenantID: demoTenant, WorkflowID: wfID, AgentName: "ops", TurnNo: 1, ToolCallID: "tc1",
+		ToolName: "reassign_lot_cas", RiskTier: "TIER_1_AUTO_WRITE", IdempotencyKey: idemKey,
+		ArgsHash: "abc", PolicyVerdict: "ALLOW", Status: "PENDING",
+	})
+	if err != nil || !already || replayed.Status != "EXECUTED" {
+		t.Fatalf("retry claim must replay EXECUTED receipt: already=%v row=%+v err=%v", already, replayed, err)
+	}
+
+	// Append 6 tool turns and verify observation masking replaces turns <= 4 with summary_stub.
+	for i := 1; i <= 6; i++ {
+		if err := s.AppendAgentTurn(ctx, ledger.AgentTurn{
+			TenantID: demoTenant, WorkflowID: wfID, TurnNo: i, Role: "tool",
+			Content:  fmt.Sprintf(`{"huge_payload":"turn-%d-raw-json-blob"}`, i),
+			ToolName: "list_open_lots", SummaryStub: fmt.Sprintf("[masked stub turn %d]", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	turns, err := s.LoadAgentTurnsForContext(ctx, demoTenant, wfID, 20, 2)
+	if err != nil || len(turns) != 6 {
+		t.Fatalf("LoadAgentTurnsForContext: len=%d err=%v", len(turns), err)
+	}
+	if turns[0].Content != "[masked stub turn 1]" {
+		t.Fatalf("old turn 1 should be masked, got %q", turns[0].Content)
+	}
+	if !strings.Contains(turns[5].Content, "huge_payload") {
+		t.Fatalf("recent turn 6 should keep full payload, got %q", turns[5].Content)
+	}
+	// agent_turns is strictly append-only.
+	if _, err := s.Pool.Exec(ctx, `DELETE FROM agent_turns WHERE workflow_id = $1`, wfID); err == nil {
+		t.Fatal("DELETE on agent_turns must be refused by database trigger")
 	}
 }

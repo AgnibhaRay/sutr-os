@@ -1,12 +1,15 @@
 package workflow
 
 import (
+	"fmt"
+
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/AryaMajumder38/kedon-agent/internal/activities"
 	"github.com/AryaMajumder38/kedon-agent/internal/domain"
 	"github.com/AryaMajumder38/kedon-agent/internal/llm"
+	"github.com/AryaMajumder38/kedon-agent/internal/policy"
 )
 
 // InboxWorkflow is the Inbox agent: one durable run per inbound message.
@@ -43,6 +46,27 @@ func InboxWorkflow(ctx workflow.Context, in activities.ExtractInput) (activities
 			ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
 		})
 		f := workflow.ExecuteChildWorkflow(cctx, PaymentWorkflow, PaymentInput{Request: *r.Payment, Policy: *r.Policy})
+		if err := f.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
+			return r, err
+		}
+	case activities.RouteAgentComms:
+		// Spawn autonomous CommsNegotiatorAgent tagged with CaMeL UNTRUSTED_EXTERNAL
+		// taint so it can negotiate in Hinglish and delegate floor recovery to Ops
+		// while being strictly blocked from sensitive financial/order write sinks.
+		cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+			WorkflowID:        r.WorkflowID,
+			ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
+		})
+		goal := fmt.Sprintf("Inbound WhatsApp from %s (external_id=%s, intent=%s, lot=%s): %q. Verify state in Postgres, reply respectfully in Hinglish, and delegate recovery to 'ops' if needed.",
+			in.Sender, in.ExternalID, ex.Intent, ex.LotCode, in.Text)
+		f := workflow.ExecuteChildWorkflow(cctx, AutonomousAgentWorkflow, AgentMissionInput{
+			TenantID:   in.TenantID,
+			AgentName:  domain.AgentComms,
+			Goal:       goal,
+			SenderRole: "system",
+			ThreadID:   "wa:" + in.ExternalID,
+			TaintLevel: policy.TaintUntrustedExternal,
+		})
 		if err := f.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
 			return r, err
 		}

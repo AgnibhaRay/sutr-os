@@ -21,6 +21,8 @@ const (
 	IntentLotReturn         Intent = "LOT_RETURN"
 	IntentVendorBill        Intent = "VENDOR_BILL"
 	IntentDeliveryConfirmed Intent = "DELIVERY_CONFIRMED"
+	IntentIssueReport       Intent = "ISSUE_REPORT"
+	IntentETAUpdate         Intent = "ETA_UPDATE"
 	IntentUnknown           Intent = "UNKNOWN"
 )
 
@@ -69,6 +71,8 @@ func (e *Extraction) Finalize() {
 		need = []string{"intent", "lot", "amount"}
 	case IntentDeliveryConfirmed:
 		need = []string{"intent", "order"}
+	case IntentIssueReport, IntentETAUpdate:
+		need = []string{"intent"}
 	default:
 		e.Overall = 0
 		return
@@ -103,6 +107,8 @@ var (
 	billWords     = []string{"bill", "invoice", "payment", "bhugtan", "paisa", "paise do", "dues", "बिल"}
 	deliveryWords = []string{"deliver", "received", "receive", "mil gaya", "mil gaye", "pahunch", "reached", "पहुंच"}
 	returnWords   = []string{"wapas", "vapas", "return", "diye", "de diya", "de diye", "aaya", "aa gaya", "aa gaye", "jama", "वापस", "दिए"}
+	issueWords    = []string{"machine kharab", "machine toot", "toot gayi", "broken", "sick", "bimar", "nahi ho payega", "shift kar", "kisi aur ko", "power cut", "problem"}
+	etaWords      = []string{"kal shaam", "kal tak", "parso", "eta", "late hoga", "de paunga", "bhej dunga"}
 )
 
 // Extract implements Extractor.
@@ -140,6 +146,10 @@ func (RuleExtractor) Extract(_ context.Context, text string) (Extraction, error)
 	case containsAny(low, returnWords):
 		e.Intent, e.Confidence["intent"] = IntentLotReturn, 0.9
 		e.extractQuantities(text)
+	case containsAny(low, issueWords):
+		e.Intent, e.Confidence["intent"] = IntentIssueReport, 0.88
+	case containsAny(low, etaWords):
+		e.Intent, e.Confidence["intent"] = IntentETAUpdate, 0.85
 	}
 	e.Finalize()
 	return e, nil

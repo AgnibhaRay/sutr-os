@@ -122,6 +122,13 @@ func (a *Activities) resolve(ctx context.Context, in ResolveInput, e llm.Extract
 		}
 		return Route{Action: RouteDelivery, WorkflowID: "dispatch:" + o.ID, OrderID: o.ID, Reason: "matched order " + o.Code,
 			Delivery: &domain.DeliveryConfirmation{IdempotencyKey: "msg:" + in.ExternalID, ReceivedBy: recv, Proof: in.Text}}, nil
+
+	case llm.IntentIssueReport, llm.IntentETAUpdate:
+		return Route{
+			Action:     RouteAgentComms,
+			WorkflowID: "agent:" + in.TenantID + ":comms:" + in.ExternalID,
+			Reason:     fmt.Sprintf("conversational %s from %s routed to autonomous CommsNegotiatorAgent (CaMeL UNTRUSTED_EXTERNAL)", e.Intent, in.Sender),
+		}, nil
 	}
 	return Route{Action: RouteUnroutable, Reason: "could not understand the message"}, nil
 }

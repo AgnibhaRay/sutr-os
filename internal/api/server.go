@@ -32,6 +32,8 @@ import (
 	"github.com/AryaMajumder38/kedon-agent/internal/harness"
 	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
 	"github.com/AryaMajumder38/kedon-agent/internal/manager"
+	"github.com/AryaMajumder38/kedon-agent/internal/policy"
+	"github.com/AryaMajumder38/kedon-agent/internal/tools"
 	"github.com/AryaMajumder38/kedon-agent/internal/workflow"
 )
 
@@ -114,6 +116,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /v1/tenants/{tenant}/supervisor/trigger", s.auth(s.triggerSupervisor))
 	mux.HandleFunc("POST /v1/tenants/{tenant}/ask", s.auth(s.ask))
 	mux.HandleFunc("POST /v1/tenants/{tenant}/manage", s.auth(s.manage))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/agents/run", s.auth(s.runAgent))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-sessions", s.auth(s.listAgentSessions))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-sessions/{id}", s.auth(s.getAgentSession))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/tool-executions", s.auth(s.listToolExecutions))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/context", s.auth(s.listContext))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-messages", s.auth(s.listAgentMessages))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/purchase-orders", s.auth(s.listPurchaseOrders))
@@ -250,9 +256,14 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Prompt     string `json:"prompt"`
 		SenderRole string `json:"sender_role"`
+		Autonomous bool   `json:"autonomous"`
 	}
 	if err := decodeLimited(w, r, &req); err != nil || strings.TrimSpace(req.Prompt) == "" {
 		writeErr(w, 400, "prompt is required")
+		return
+	}
+	if req.Autonomous {
+		s.dispatchAutonomousAgent(w, r, r.PathValue("tenant"), domain.AgentSupervisor, req.Prompt, req.SenderRole, 20)
 		return
 	}
 	resp, err := s.Manager.Direct(r.Context(), manager.DirectiveRequest{
@@ -270,6 +281,141 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, resp)
+}
+
+func (s *Server) runAgent(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Agent       string `json:"agent"`
+		Goal        string `json:"goal"`
+		SenderRole  string `json:"sender_role"`
+		WaitSeconds int    `json:"wait_seconds"`
+	}
+	if err := decodeLimited(w, r, &req); err != nil || strings.TrimSpace(req.Goal) == "" {
+		writeErr(w, 400, "goal is required")
+		return
+	}
+	agentName := strings.ToLower(strings.TrimSpace(req.Agent))
+	if agentName == "" {
+		agentName = domain.AgentSupervisor
+	}
+	if _, ok := tools.GetSpec(agentName); !ok {
+		writeErr(w, 400, "unknown agent persona (allowed: manager, ops, procurement, comms, finance)")
+		return
+	}
+	s.dispatchAutonomousAgent(w, r, r.PathValue("tenant"), agentName, req.Goal, req.SenderRole, req.WaitSeconds)
+}
+
+func (s *Server) dispatchAutonomousAgent(w http.ResponseWriter, r *http.Request, tenant, agentName, goal, senderRole string, waitSeconds int) {
+	role := strings.ToLower(strings.TrimSpace(senderRole))
+	if role != "owner" && role != "manager" {
+		if s.Store != nil {
+			_ = s.Store.RecordHarnessRun(r.Context(), ledger.HarnessRun{
+				TenantID: tenant, HarnessName: "autonomous_" + agentName, Intent: "AUTONOMOUS_AGENT",
+				SenderRole: role, Prompt: goal, Answer: "RBAC_DENIED",
+				BlockedTools: []string{"rbac_denied"}, Source: "rbac-guard", Verified: false,
+			})
+		}
+		writeErr(w, 403, fmt.Sprintf("role %q is not authorized to launch autonomous agent %q", role, agentName))
+		return
+	}
+	if s.Temporal == nil {
+		writeErr(w, 503, "temporal client unavailable")
+		return
+	}
+
+	wfID := fmt.Sprintf("agent:%s:%s:%d", tenant, agentName, time.Now().UnixNano())
+	run, err := s.Temporal.ExecuteWorkflow(r.Context(), client.StartWorkflowOptions{
+		ID:        wfID,
+		TaskQueue: s.taskQueue(),
+		Priority:  temporal.Priority{PriorityKey: 2, FairnessKey: tenant},
+	}, workflow.AutonomousAgentWorkflow, workflow.AgentMissionInput{
+		TenantID:   tenant,
+		AgentName:  agentName,
+		Goal:       goal,
+		SenderRole: role,
+		ThreadID:   wfID,
+		TaintLevel: policy.TaintTrusted,
+	})
+	if err != nil {
+		slog.Error("start autonomous agent failed", "agent", agentName, "err", err)
+		writeErr(w, 502, "failed to launch autonomous agent")
+		return
+	}
+
+	if waitSeconds <= 0 {
+		waitSeconds = 20
+	}
+	if waitSeconds > 25 {
+		waitSeconds = 25
+	}
+	waitCtx, cancel := context.WithTimeout(r.Context(), time.Duration(waitSeconds)*time.Second)
+	defer cancel()
+	var res workflow.AgentMissionResult
+	if err := run.Get(waitCtx, &res); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeJSON(w, 202, map[string]any{
+				"workflow_id": wfID,
+				"agent_name":  agentName,
+				"status":      "RUNNING_OR_WAITING_HITL",
+			})
+			return
+		}
+		slog.Error("autonomous agent mission failed", "wf", wfID, "err", err)
+		writeErr(w, 500, "autonomous agent mission failed")
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func (s *Server) listAgentSessions(w http.ResponseWriter, r *http.Request) {
+	list, err := s.Store.ListAgentSessions(r.Context(), r.PathValue("tenant"), 25)
+	if err != nil {
+		slog.Error("list agent sessions failed", "err", err)
+		writeErr(w, 500, "failed to load agent sessions")
+		return
+	}
+	writeJSON(w, 200, list)
+}
+
+func (s *Server) getAgentSession(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	tenant, id := r.PathValue("tenant"), r.PathValue("id")
+	sess, err := s.Store.GetAgentSession(ctx, tenant, id)
+	if errors.Is(err, ledger.ErrNotFound) {
+		writeErr(w, 404, "unknown agent session")
+		return
+	}
+	if err != nil {
+		slog.Error("get agent session failed", "err", err)
+		writeErr(w, 500, "failed to load agent session")
+		return
+	}
+	turns, _ := s.Store.LoadAgentTurnsForContext(ctx, tenant, id, 40, 40)
+	execs, _ := s.Store.ListToolExecutions(ctx, tenant, id, 40)
+	resp := map[string]any{
+		"session":         sess,
+		"turns":           turns,
+		"tool_executions": execs,
+	}
+	if s.Temporal != nil {
+		if v, err := s.Temporal.QueryWorkflow(ctx, id, "", workflow.QueryState); err == nil {
+			var live workflow.AgentLiveState
+			if v.Get(&live) == nil {
+				resp["live"] = live
+			}
+		}
+	}
+	writeJSON(w, 200, resp)
+}
+
+func (s *Server) listToolExecutions(w http.ResponseWriter, r *http.Request) {
+	list, err := s.Store.ListToolExecutions(r.Context(), r.PathValue("tenant"), r.URL.Query().Get("workflow_id"), 40)
+	if err != nil {
+		slog.Error("list tool executions failed", "err", err)
+		writeErr(w, 500, "failed to load tool executions")
+		return
+	}
+	writeJSON(w, 200, list)
 }
 
 func (s *Server) listContext(w http.ResponseWriter, r *http.Request) {

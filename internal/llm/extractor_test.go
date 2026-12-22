@@ -23,6 +23,7 @@ func TestRuleExtractor_Hinglish(t *testing.T) {
 			intent: IntentVendorBill, lot: "M0051", challan: "2241", amount: 12_160_00, autonomous: true},
 		{text: "K1001 ka maal mil gaya, sab theek hai", intent: IntentDeliveryConfirmed, order: "K1001", autonomous: true},
 		{text: "Rafiq ne kuch kurte wapas diye", intent: IntentLotReturn, autonomous: false},
+		{text: "Bhaiya sewing machine toot gayi, sirf 40 piece kal tak de paunga, baaki 60 kisi aur ko shift kar do", intent: IntentIssueReport, autonomous: true},
 		{text: "kal baat karte hain", intent: IntentUnknown, autonomous: false},
 	}
 	for _, tc := range tests {

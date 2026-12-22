@@ -32,18 +32,21 @@ To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
 |---|---|
 | `migrations/001_init.sql` | All tables, `CHECK`/partial `UNIQUE` constraints, tenant-leading composite indexes, PostgreSQL RLS policies, `lot_balances` view, and `forbid_mutation()` append-only triggers |
 | `migrations/002_seed_demo.sql` | Demo tenant (`11111111-1111-1111-1111-111111111111`), 7 karigars, 2 fabric SKUs, initial memories & shared context |
-| `internal/domain/` | Zero-I/O pure Go rules: `AssessOrder`, `AssignWork`, `Reconcile`, `PiecesOut`, `Payout`, `Policy.Validate` |
+| `migrations/003_autonomous_agents.sql` | Optimistic concurrency `version` columns, `agent_sessions`, append-only `agent_turns` (observation masking), `tool_executions` (idempotency receipt ledger), `tenant_usage_daily` (budgets) + RLS |
+| `internal/domain/` | Zero-I/O pure Go rules: `AssessOrder`, `AssignWork`, `Reconcile`, `PiecesOut`, `Payout`, `Policy.Validate`, `AutonomyConfig` |
+| `internal/policy/` | Deterministic 4-tier Policy Decision Point (`ALLOW`/`NEED_APPROVAL`/`DENY_REPLAN`/`BLOCK_FATAL`), DeepMind CaMeL `UNTRUSTED_EXTERNAL` taint enforcement, SHA-256 loop detector, per-tool circuit breaker |
+| `internal/tools/` | Governed Read+Write Tool Registry (versioned reads, CAS `reassign_lot_cas`/`split_lot_cas`/`publish_shared_context_cas`, POs, WhatsApp, `delegate_to_agent`) & 5 `AgentSpec` personas (`manager`, `ops`, `procurement`, `comms`, `finance`) |
 | `internal/codec/` | Client-side AES-256-GCM Temporal `PayloadCodec` + 1.5 MB Claim-Check threshold guard |
-| `internal/ledger/` | Tuned `pgxpool` store: idempotent orders, lots, append-only material ledger, `ReservePayment`, `ReserveStock` (`FOR UPDATE`) + post-consume-guarded `ReleaseStock` Saga, `InTenantTx` RLS helper, episodic `agent_memories`, `shared_context`, `agent_messages`, `purchase_orders`, `harness_runs` (with token accounting), parallel `errgroup` `Dashboard` |
+| `internal/ledger/` | Tuned `pgxpool` store: idempotent orders, lots, append-only material ledger, `ReservePayment`, `ReserveStock` (`FOR UPDATE`) + post-consume-guarded `ReleaseStock` Saga, CAS `ReassignLotCAS`/`SplitLotCAS`/`PublishContextCAS`, `tool_executions`, `agent_sessions`/`agent_turns`, `InTenantTx` RLS helper, episodic `agent_memories`, `shared_context`, `agent_messages`, `purchase_orders`, `harness_runs`, parallel `errgroup` `Dashboard` |
 | `internal/bank/` | `Gateway` interface + Postgres-backed idempotent `MockGateway` |
-| `internal/llm/` | Hinglish `RuleExtractor`, `OpenAICompatible` client (retryable HTTP classification + XML delimiters + token usage), token-boundary `Validate` hallucination guard |
-| `internal/agent/` | Bounded tool-calling `Runner` (`MaxSteps = 5`, `MaxTokens = 768`, `MaxToolsPerStep = 4`, read-only allowlist, heartbeat hook), `TriageLateLot`, `DraftChaseMessage` |
+| `internal/llm/` | Quarantined Q-LLM Hinglish `RuleExtractor` (incl. `ISSUE_REPORT`/`ETA_UPDATE`), `OpenAICompatible` client, token-boundary `Validate` hallucination guard |
+| `internal/agent/` | Single-turn durable `TurnReasoner` (`OpenAITurnReasoner` with HTTP 429 `Retry-After`, `OfflineReasoner`, `ScriptedReasoner`) + bounded tool-calling `Runner` |
 | `internal/harness/` | Intent-scoped read-only harnesses (`quote_capacity`, `leak_finance_audit`, `production_plan`, `stock_warehouse`), fail-closed RBAC, numeric rupee verifier, telemetry |
 | `internal/manager/` | End-to-end **Company Manager Orchestrator** (`CREATE_ORDER`, `PROCURE_STOCK`, `REASSIGN_LOT`, `COMPANY_BRIEF` + query delegation, synchronous Update dispatch) |
-| `internal/activities/` | Idempotent Temporal activities (with `RecordHeartbeat` + Temporal-first `SaveInbox`) + `Chaos.CrashAfterTransfer` injector |
-| `internal/workflow/` | `OrderWorkflow`, `LotWorkflow` (with synchronous `UpdateReassignLot` + cancellation safety + `GetVersion`), `PaymentWorkflow` (with synchronous `UpdateOwnerDecision`), `DispatchWorkflow`, `PurchaseWorkflow`, `InboxWorkflow` (`kedon-llm` queue), `FactorySupervisorWorkflow` (safe `ContinueAsNew`), `SupervisorTriggerWorkflow`, `WorkflowReplayer` tests |
+| `internal/activities/` | Idempotent Temporal activities (`LoadAgentContext`, `ReasonOneTurn`, `EvaluateToolPolicy`, `ExecuteGovernedTool`, `CompactAgentMemory` + factory sinks + heartbeats) + `Chaos.CrashAfterTransfer` |
+| `internal/workflow/` | **`AutonomousAgentWorkflow`** (durable ReAct loop + self-correction + mid-loop HITL + delegation DAG + race-free `ContinueAsNew`) + deterministic sinks (`OrderWorkflow`, `LotWorkflow`, `PaymentWorkflow`, `DispatchWorkflow`, `PurchaseWorkflow`, `InboxWorkflow`, `FactorySupervisorWorkflow`), `WorkflowReplayer` tests |
 | `internal/schedule/` | Idempotent Temporal Schedule registration (`Asia/Kolkata`, jittered `standup`, `stock_audit`, `quality_audit`, `invoice_chase`) |
-| `internal/api/` | HTTP routes (1 MiB body limit, optional Bearer auth & HMAC webhook verification, Temporal-first `/inbox`, synchronous Update `/resolve`) + live Fleet Console (`console.html`) |
+| `internal/api/` | HTTP routes (`/agents/run`, `/agent-sessions`, `/tool-executions`, `/manage`, `/ask`, Temporal-first `/inbox`, synchronous Update `/resolve`) + live Fleet Console (`console.html`) |
 | `cmd/worker`, `cmd/api`, `cmd/sim` | Dual autoscaled Temporal workers (`kedon-fleet` + rate-limited `kedon-llm`), graceful-shutdown HTTP server, black-box karigar/buyer simulator |
 
 ---
@@ -92,8 +95,8 @@ go vet ./...
 go test -race -v -count=1 ./internal/...
 ```
 Verify:
-- Zero compiler warnings, zero vet issues, **zero data races** across all 9 tested packages (`agent`, `api`, `codec`, `domain`, `harness`, `ledger`, `llm`, `manager`, `workflow`).
-- Confirm Postgres integration tests actually ran against `:5433` (not skipped!).
+- Zero compiler warnings, zero vet issues, **zero data races** across all 10 tested packages (`agent`, `api`, `codec`, `domain`, `harness`, `ledger`, `llm`, `manager`, `policy`, `workflow`).
+- Confirm Postgres integration tests actually ran against `:5433` (not skipped!), including `TestCAS_SplitLotAndReassignRejectStaleVersion` and `TestToolExecutions_IdempotencyAndTurnsObservationMasking`.
 
 ### Check 2: Database Immutability & Constraint Enforcement
 Connect directly to Postgres (`docker compose exec -T postgres psql -U kedon -d kedon`) and attempt illegal mutations:
@@ -130,8 +133,10 @@ With `bin/api` and `bin/worker` running, test `POST /v1/tenants/{tenant}/manage`
    - Verify real `PurchaseWorkflow` runs on Temporal, creates `PO-101`, transitions `ORDERED → RECEIVED`, increases `cotton-printed` `available_meters` by `+250 m`, and writes `purchase → fabric` & `purchase → manager` rows in `agent_messages`.
 3. **Live lot reassignment:** Pick any open lot code (`M00XX`) and send `{"sender_role":"owner","prompt":"Reassign lot M00XX to Salma"}`
    - Verify `lots.karigar_id` updates live, SLA/chase count resets, `shared_context` updates, and completing the lot via `/inbox` pays **Salma** (not the original karigar).
-4. **Full company brief:** `{"sender_role":"owner","prompt":"Run full company health check & fix bottlenecks"}`
-   - Verify cross-department `agent_messages` (`sales`, `finance`, `people`), `company/executive_brief` in `shared_context`, and if any SKU is below reorder point, an autonomous `PurchaseWorkflow` spawns automatically.
+5. **Autonomous Agent Runtime (`POST /v1/tenants/{tenant}/agents/run`):**
+   - Launch `{"agent":"manager","sender_role":"owner","goal":"Audit warehouse fabric stock and open POs"}` — verify real multi-turn `AutonomousAgentWorkflow` execution, `delegate_to_agent` child workflow spawning `procurement`, persisted rows in `agent_sessions` + `agent_turns` + `tool_executions`, and inspect via `GET /agent-sessions/{id}`.
+   - Send a messy Hinglish disruption message to `POST /inbox` (e.g. `"Bhaiya sewing machine toot gayi, sirf 40 piece kal tak de paunga, baaki 60 kisi aur ko shift kar do"`) — verify `InboxWorkflow` classifies `ISSUE_REPORT` and spawns `CommsNegotiatorAgent` tagged `UNTRUSTED_EXTERNAL`.
+   - Verify `agent_loop_test.go` exercises self-correction (`DENY_REPLAN`), CAS conflict replanning, Tier-2 HITL rejection replanning, CaMeL taint blocking, loop-breaker halting, and persistent `ContinueAsNew` signal draining.
 
 ### Check 6: Multi-Year Durability (`ContinueAsNew`, Schedules, Versioning)
 1. Inspect Temporal UI (`http://localhost:8233`) → **Schedules** and verify all 4 schedules (`kedon-standup-...`, `kedon-stock_audit-...`, `kedon-quality_audit-...`, `kedon-invoice_chase-...`) are active with `Overlap = SKIP`.

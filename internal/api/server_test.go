@@ -102,3 +102,35 @@ func TestServer_ResolveRejectsNegativeCorrection(t *testing.T) {
 		t.Fatalf("expected 400 for negative correction units, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestServer_AutonomousAgentEndpointEnforcesFailClosedRBAC(t *testing.T) {
+	srv := NewServer(Options{})
+	h := srv.Routes()
+
+	// Empty sender_role -> 403 fail-closed.
+	req := httptest.NewRequest(http.MethodPost, "/v1/tenants/t1/agents/run",
+		strings.NewReader(`{"agent":"manager","goal":"Audit factory stock"}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for empty sender_role, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Karigar -> 403.
+	req = httptest.NewRequest(http.MethodPost, "/v1/tenants/t1/agents/run",
+		strings.NewReader(`{"agent":"ops","sender_role":"karigar","goal":"Reassign lot"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for karigar launching autonomous agent, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Unknown agent persona -> 400.
+	req = httptest.NewRequest(http.MethodPost, "/v1/tenants/t1/agents/run",
+		strings.NewReader(`{"agent":"rogue_bot","sender_role":"owner","goal":"Do stuff"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown agent persona, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}

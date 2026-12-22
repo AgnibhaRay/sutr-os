@@ -39,9 +39,11 @@ const (
 	SignalCancelOrder   = "cancel-order"
 	SignalReassignLot   = "reassign-lot"
 	SignalPOReceived    = "po-received"
+	SignalAgentGoal     = "agent-goal"
 
 	UpdateOwnerDecision = "update-owner-decision"
 	UpdateReassignLot   = "update-reassign-lot"
+	UpdateAgentGoal     = "update-agent-goal"
 
 	QueryState = "state"
 )

@@ -49,6 +49,60 @@ type Policy struct {
 
 	// DaySeconds compresses time for demos. Production = 86400.
 	DaySeconds int `json:"day_seconds"`
+
+	// Autonomy configures guardrails, budgets, and kill-switches for the
+	// durable LLM agent fleet (backwards-compatible when omitted in JSON).
+	Autonomy AutonomyConfig `json:"autonomy,omitempty"`
+}
+
+// AutonomyConfig bounds probabilistic agent loops per factory tenant.
+type AutonomyConfig struct {
+	DailyTokenBudget      int               `json:"daily_token_budget,omitempty"`
+	MaxTurnsPerMission    int               `json:"max_turns_per_mission,omitempty"`
+	MaxDelegationDepth    int               `json:"max_delegation_depth,omitempty"`
+	MaxConsecutiveDenials int               `json:"max_consecutive_denials,omitempty"`
+	MaxAutoReworkPct      float64           `json:"max_auto_rework_pct,omitempty"`
+	MaxAutoPOPaise        int64             `json:"max_auto_po_paise,omitempty"`
+	AutoReassignEnabled   *bool             `json:"auto_reassign_enabled,omitempty"`
+	AutoNegotiateEnabled  *bool             `json:"auto_negotiate_enabled,omitempty"`
+	DisabledTools         []string          `json:"disabled_tools,omitempty"`
+	ToolTierOverrides     map[string]string `json:"tool_tier_overrides,omitempty"`
+}
+
+// EffectiveAutonomy resolves tenant autonomy settings with safe production defaults.
+func (p Policy) EffectiveAutonomy() AutonomyConfig {
+	a := p.Autonomy
+	if a.DailyTokenBudget <= 0 {
+		a.DailyTokenBudget = 250_000
+	}
+	if a.MaxTurnsPerMission <= 0 {
+		a.MaxTurnsPerMission = 8
+	}
+	if a.MaxDelegationDepth <= 0 {
+		a.MaxDelegationDepth = 3
+	}
+	if a.MaxConsecutiveDenials <= 0 {
+		a.MaxConsecutiveDenials = 3
+	}
+	if a.MaxAutoReworkPct <= 0 {
+		a.MaxAutoReworkPct = 10.0
+	}
+	if a.MaxAutoPOPaise <= 0 {
+		limit := p.AutoPayLimitPaise
+		if limit <= 0 {
+			limit = 25_000_00
+		}
+		a.MaxAutoPOPaise = limit * 2
+	}
+	if a.AutoReassignEnabled == nil {
+		t := true
+		a.AutoReassignEnabled = &t
+	}
+	if a.AutoNegotiateEnabled == nil {
+		t := true
+		a.AutoNegotiateEnabled = &t
+	}
+	return a
 }
 
 // Day is the length of one "factory day" under this policy.

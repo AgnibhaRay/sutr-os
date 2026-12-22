@@ -83,7 +83,10 @@ Then open:
 
 | Problem | How `kedon-agent` solves it |
 |---|---|
-| **LLM arithmetic & hallucinations** | LLMs never calculate money or mutate state. `internal/llm.Validate` verifies every extracted lot code, quantity, and rupee amount appears as an exact token (stripping lot/challan IDs first so `M0051` never validates `51`) — capping confidence on anything ungrounded (including invented `rejected_units`) so the owner is asked first. Harness verifiers check every `₹` amount against live Postgres snapshots and force deterministic fallback on any blocked tool attempt. |
+| **Durable Autonomous Multi-Agent Runtime** | `AutonomousAgentWorkflow` (`internal/workflow/agent_loop.go`) hosts 5 real LLM-driven ReAct agents (**Company Manager**, **Production Ops**, **Procurement**, **Comms Negotiator**, **Finance Controller**). Think (`ReasonOneTurn` on `kedon-llm`) and Act (`ExecuteGovernedTool` on `kedon-fleet`) are separate Temporal Activities so crashes never re-call the LLM or double-write. Externalized turns (`agent_turns`) apply Anthropic/Manus observation masking while persistent entity agents rotate via race-free `ContinueAsNew` (`AllHandlersFinished` → `ReceiveAsync` drain). |
+| **4-Tier Policy Sandbox, CAS & CaMeL Taint** | Every tool call passes `internal/policy` before touching state: **Tier 0 Read**, **Tier 1 Auto-Write** (idempotent `tool_executions` + optimistic concurrency `expected_version` CAS on `reassign_lot_cas` / `split_lot_cas` / `publish_shared_context_cas`), **Tier 2 Durable HITL Pause** (`UpdateOwnerDecision`, feeding rejections back to the LLM to replan!), and **Tier 3 Prohibited**. Policy/CAS rejections return structured `DENY_REPLAN` / `CONFLICT_STALE_STATE` JSON so agents self-correct on Turn $N+1$. External WhatsApp messages carry DeepMind CaMeL `UNTRUSTED_EXTERNAL` taint labels, hard-blocking prompt injections from financial/PO/order sinks even across delegations. |
+| **Loop Detection, Circuit Breakers & Budgets** | Sliding-window SHA-256 `(tool, canonical_args)` loop fingerprinting stops identical repeat & `A→B→A→B` spirals; per-tool circuit breakers (`CLOSED`/`OPEN`/`HALF_OPEN`) protect against upstream outages; delegation depth (`<=3`) & ancestor-cycle checks enforce a strict DAG; `tenant_usage_daily` enforces per-tenant daily token & spend caps. |
+| **LLM arithmetic & hallucinations** | LLMs never calculate money or mutate state directly. `internal/llm.Validate` verifies every extracted lot code, quantity, and rupee amount appears as an exact token (stripping lot/challan IDs first so `M0051` never validates `51`) — capping confidence on anything ungrounded (including invented `rejected_units`) so the owner is asked first. Harness verifiers check every `₹` amount against live Postgres snapshots and force deterministic fallback on any blocked tool attempt. |
 | **Double-paying a vendor on crash or retry** | `ReservePayment` writes `PENDING` to Postgres **before** calling the bank. A partial unique index `UNIQUE (tenant_id, lot_id, stage) WHERE status <> 'REJECTED'` blocks concurrent races and duplicate bills (without letting a rejected fraud bill lock out a legitimate payout); the saved `idempotency_key` goes to the bank so crash retries replay the original receipt. |
 | **Concurrent fabric overselling & cancellations** | `ReserveStock` acquires a ~2ms row-level `SELECT ... FOR UPDATE` lock on the single `(tenant_id, sku)` row and records an append-only `stock_movements` entry. If an order cancels or fails before production starts, a Temporal Saga compensation (`ReleaseStock` in `NewDisconnectedContext`) returns the meters — and locks the SKU row to refuse release if a `CONSUME` movement already exists (zero phantom stock). |
 | **Silent fabric leakage / register tampering** | `material_movements` and `stock_movements` are strictly append-only (enforced by the `forbid_mutation()` Postgres trigger). Balances are `SUM`s over `lot_balances`, never mutable `UPDATE`s. |
@@ -127,21 +130,24 @@ cmd/
   worker/       Dual autoscaled Temporal workers (kedon-fleet + rate-limited kedon-llm) + schedules
   sim/          Black-box Hinglish karigar & buyer simulator
 internal/
-  domain/       Pure Go policy, pricing, karigar ranking, reconciliation (zero I/O)
+  domain/       Pure Go policy (+ AutonomyConfig), pricing, karigar ranking, reconciliation (zero I/O)
+  policy/       Deterministic 4-tier Policy Decision Point, CaMeL taint enforcer, loop detector & circuit breakers
+  tools/        Governed Read+Write Tool Registry (CAS split/reassign, PO, WhatsApp, delegation) & 5 AgentSpecs
   codec/        Client-side AES-256-GCM Temporal PayloadCodec + 1.5 MB Claim-Check guard
-  ledger/       Tuned pgxpool store (append-only ledgers, stock locks, RLS InTenantTx, blackboard, bus, POs)
+  ledger/       Tuned pgxpool store (append-only ledgers, stock locks, CAS ops, tool_executions, agent_sessions/turns, RLS InTenantTx)
   bank/         Idempotent payout gateway boundary + Postgres-backed mock bank
-  llm/          Hinglish extractor, OpenAI-compatible client, token-boundary hallucination guard
-  agent/        Bounded tool-calling LLM loops (Exception Triage & Comms agents + token accounting)
+  llm/          Quarantined Q-LLM Hinglish extractor, OpenAI-compatible client, token-boundary hallucination guard
+  agent/        Single-turn durable TurnReasoner (OpenAI + Retry-After + Offline + Scripted) & bounded loops
   harness/      Intent-scoped read-only harnesses with fail-closed RBAC, numeric verifier + telemetry
-  manager/      End-to-end Company Manager Orchestrator (directives + handoff bus)
+  manager/      Company Manager Orchestrator (directives + handoff bus)
   schedule/     Idempotent Temporal Schedule bootstrapper (IST timezone + anti-thundering-herd jitter)
-  activities/   Idempotent Temporal activities (with heartbeats) + Chaos crash injector
-  workflow/     Order, Lot, Payment, Dispatch, Purchase, Inbox, and FactorySupervisor workflows
-  api/          HTTP routes + live dark-mode Mission-Control Console
+  activities/   Idempotent Temporal activities (agent runtime + factory sinks + heartbeats + Chaos crash)
+  workflow/     AutonomousAgentWorkflow (durable ReAct) + Order, Lot, Payment, Dispatch, Purchase, Inbox, Supervisor
+  api/          HTTP routes (/agents/run, /agent-sessions, /tool-executions, /manage, /inbox) + Mission-Control Console
 migrations/
-  001_init.sql       Schema, constraints, partial payment index, composite indexes, RLS, append-only triggers
-  002_seed_demo.sql  Demo factory + 7 karigars + fabric stock + initial context
+  001_init.sql               Schema, constraints, partial payment index, composite indexes, RLS, append-only triggers
+  002_seed_demo.sql          Demo factory + 7 karigars + fabric stock + initial context
+  003_autonomous_agents.sql  CAS version columns, agent_sessions, append-only agent_turns, tool_executions, tenant_usage_daily
 VERIFICATION.md      Independent 8-part verification & performance audit protocol
 CLAUDE.md / AGENTS.md  Auto-discovered audit instructions for Claude Code & coding agents
 ```

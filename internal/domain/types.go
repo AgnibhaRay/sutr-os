@@ -41,18 +41,21 @@ const (
 
 // Agents in the fleet. Used for audit trails.
 const (
-	AgentOrder      = "order"
-	AgentSales      = "sales"
-	AgentPeople     = "people"
-	AgentWork       = "work-order"
-	AgentFabric     = "fabric"
-	AgentPurchase   = "purchase"
-	AgentFinance    = "finance"
-	AgentDispatch   = "dispatch"
-	AgentAccounts   = "accounts"
-	AgentInbox      = "inbox"
-	AgentTriage     = "triage"
-	AgentSupervisor = "manager"
+	AgentOrder       = "order"
+	AgentSales       = "sales"
+	AgentPeople      = "people"
+	AgentWork        = "work-order"
+	AgentFabric      = "fabric"
+	AgentPurchase    = "purchase"
+	AgentFinance     = "finance"
+	AgentDispatch    = "dispatch"
+	AgentAccounts    = "accounts"
+	AgentInbox       = "inbox"
+	AgentTriage      = "triage"
+	AgentSupervisor  = "manager"
+	AgentOps         = "ops"
+	AgentProcurement = "procurement"
+	AgentComms       = "comms"
 )
 
 // Owner decisions on escalations.

@@ -20,6 +20,7 @@ import (
 	"github.com/AryaMajumder38/kedon-agent/internal/domain"
 	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
 	"github.com/AryaMajumder38/kedon-agent/internal/llm"
+	"github.com/AryaMajumder38/kedon-agent/internal/tools"
 )
 
 // Chaos injects real failures for demos. It is how we PROVE crash safety.
@@ -36,6 +37,8 @@ type Activities struct {
 	Bank      bank.Gateway
 	Extractor llm.Extractor
 	Agents    *agent.FactoryAgents
+	Reasoner  agent.TurnReasoner
+	ToolExec  *tools.Executor
 	Chaos     *Chaos
 }
 

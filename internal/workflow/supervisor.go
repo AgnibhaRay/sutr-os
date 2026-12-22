@@ -9,6 +9,7 @@ import (
 
 	"github.com/AryaMajumder38/kedon-agent/internal/activities"
 	"github.com/AryaMajumder38/kedon-agent/internal/domain"
+	"github.com/AryaMajumder38/kedon-agent/internal/policy"
 )
 
 // SignalSupervisorEvent wakes the permanent FactorySupervisorWorkflow.
@@ -211,6 +212,27 @@ func FactorySupervisorWorkflow(ctx workflow.Context, st SupervisorState) error {
 				DedupeKey: "mgr-buyer-fulfilled:" + key,
 			})
 			summary = "Notified Sales agent of fulfilled buyer " + entity
+
+		case "autonomous_directive":
+			goal := ev.Detail
+			if goal == "" {
+				goal = "Run autonomous factory health audit and resolve active bottlenecks."
+			}
+			missionID := "agent:" + st.TenantID + ":manager:" + key
+			cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+				WorkflowID:        missionID,
+				ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
+			})
+			f := workflow.ExecuteChildWorkflow(cctx, AutonomousAgentWorkflow, AgentMissionInput{
+				TenantID:   st.TenantID,
+				AgentName:  domain.AgentSupervisor,
+				Goal:       goal,
+				SenderRole: "system",
+				ThreadID:   missionID,
+				TaintLevel: policy.TaintTrusted,
+			})
+			_ = f.GetChildWorkflowExecution().Get(ctx, nil)
+			summary = "Dispatched autonomous CompanyManagerAgent " + missionID
 
 		default:
 			if err := workflow.ExecuteActivity(ctx, acts.RunSupervisorSweep, activities.SweepInput{

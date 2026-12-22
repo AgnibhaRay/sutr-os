@@ -194,4 +194,5 @@ func TestWorkflowReplayer_RegistersAllFleetWorkflows(t *testing.T) {
 	replayer.RegisterWorkflow(InboxWorkflow)
 	replayer.RegisterWorkflow(FactorySupervisorWorkflow)
 	replayer.RegisterWorkflow(SupervisorTriggerWorkflow)
+	replayer.RegisterWorkflow(AutonomousAgentWorkflow)
 }

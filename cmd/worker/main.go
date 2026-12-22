@@ -32,6 +32,7 @@ import (
 	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
 	"github.com/AryaMajumder38/kedon-agent/internal/llm"
 	"github.com/AryaMajumder38/kedon-agent/internal/schedule"
+	"github.com/AryaMajumder38/kedon-agent/internal/tools"
 	"github.com/AryaMajumder38/kedon-agent/internal/workflow"
 )
 
@@ -62,9 +63,10 @@ func main() {
 
 	var extractor llm.Extractor = llm.RuleExtractor{}
 	var agentRunner *agent.Runner
+	var turnReasoner agent.TurnReasoner = agent.OfflineReasoner{}
 	if cfg.LLMAPIKey != "" {
 		httpClient := &http.Client{
-			Timeout: 25 * time.Second,
+			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
 				MaxIdleConns:        128,
 				MaxIdleConnsPerHost: 64,
@@ -89,16 +91,25 @@ func main() {
 				activity.RecordHeartbeat(ctx, step)
 			},
 		}
-		slog.Info("LLM extraction + bounded agent loops enabled", "model", cfg.LLMModel, "llm_queue", cfg.TaskQueueLLM)
+		turnReasoner = &agent.OpenAITurnReasoner{
+			BaseURL: cfg.LLMBaseURL,
+			APIKey:  cfg.LLMAPIKey,
+			Model:   cfg.LLMModel,
+			HTTP:    httpClient,
+		}
+		slog.Info("Autonomous LLM agents + bounded loops enabled", "model", cfg.LLMModel, "llm_queue", cfg.TaskQueueLLM)
 	} else {
-		slog.Info("LLM offline mode: Hinglish rules + memory-backed heuristic agents (set KEDON_LLM_API_KEY for hosted LLM)")
+		slog.Info("LLM offline mode: Hinglish rules + offline multi-turn agent reasoner (set KEDON_LLM_API_KEY for live probabilistic LLM agents)")
 	}
 
+	launcher := &workflow.TemporalLauncher{Client: c, TaskQueue: cfg.TaskQueue}
 	acts := &activities.Activities{
 		Store:     store,
 		Bank:      &bank.MockGateway{Pool: store.Pool},
 		Extractor: extractor,
 		Agents:    &agent.FactoryAgents{Store: store, Runner: agentRunner},
+		Reasoner:  turnReasoner,
+		ToolExec:  tools.NewExecutor(store, launcher),
 		Chaos:     &activities.Chaos{CrashAfterTransfer: cfg.ChaosCrash},
 	}
 	if cfg.ChaosCrash {
@@ -121,6 +132,7 @@ func main() {
 	coreWorker.RegisterWorkflow(workflow.InboxWorkflow)
 	coreWorker.RegisterWorkflow(workflow.FactorySupervisorWorkflow)
 	coreWorker.RegisterWorkflow(workflow.SupervisorTriggerWorkflow)
+	coreWorker.RegisterWorkflow(workflow.AutonomousAgentWorkflow)
 	coreWorker.RegisterActivity(acts)
 
 	// 2. Dedicated LLM Worker (isolated rate-limited queue so slow LLM calls never starve payouts).

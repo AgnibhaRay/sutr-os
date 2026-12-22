@@ -23,6 +23,7 @@ var ErrMaxStepsExceeded = errors.New("agent: max reasoning steps exceeded")
 type HTTPError struct {
 	StatusCode int
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *HTTPError) Error() string {

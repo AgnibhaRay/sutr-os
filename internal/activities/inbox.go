@@ -6,21 +6,53 @@ import (
 	"fmt"
 	"strings"
 
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/temporal"
+
 	"github.com/AryaMajumder38/kedon-agent/internal/domain"
 	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
 	"github.com/AryaMajumder38/kedon-agent/internal/llm"
 )
 
-// ExtractMessage runs the LLM layer. As an activity, a flaky model API gets
-// retries, and the result is recorded in workflow history so a replay never
-// calls (or pays for) the model again.
+// ExtractMessage persists the inbound message idempotently (Temporal-first,
+// eliminating the HTTP dual-write message-loss bug) and runs the LLM layer.
+// Permanent 4xx errors fail fast; transient 429/5xx errors retry with backoff
+// before degrading to deterministic rules on the final attempt.
 func (a *Activities) ExtractMessage(ctx context.Context, in ExtractInput) (llm.Extraction, error) {
+	if a.Store != nil {
+		_, _, _ = a.Store.SaveInbox(ctx, in.TenantID, in.ExternalID, in.Sender, in.Text)
+	}
+	tryHeartbeat(ctx, "extracting")
 	e, err := a.Extractor.Extract(ctx, in.Text)
 	if err != nil {
-		return e, err
+		var he *llm.HTTPError
+		if errors.As(err, &he) && !he.IsRetryable() {
+			return llm.Extraction{}, temporal.NewNonRetryableApplicationError(err.Error(), "LLMClientError", err)
+		}
+		if attempt := tryAttempt(ctx); attempt >= 3 {
+			// Final attempt fallback so a prolonged LLM outage never stalls factory chatter.
+			e, err = llm.RuleExtractor{}.Extract(ctx, in.Text)
+			if err != nil {
+				return e, err
+			}
+		} else {
+			return e, err
+		}
 	}
-	_ = a.Store.UpdateInbox(ctx, in.TenantID, in.ExternalID, "EXTRACTED", e)
+	if a.Store != nil {
+		_ = a.Store.UpdateInbox(ctx, in.TenantID, in.ExternalID, "EXTRACTED", e)
+	}
 	return e, nil
+}
+
+func tryHeartbeat(ctx context.Context, details any) {
+	defer func() { _ = recover() }()
+	activity.RecordHeartbeat(ctx, details)
+}
+
+func tryAttempt(ctx context.Context) int32 {
+	defer func() { _ = recover() }()
+	return activity.GetInfo(ctx).Attempt
 }
 
 // ResolveMessage grounds the extraction against the ledger: which lot, which

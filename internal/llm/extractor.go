@@ -24,6 +24,13 @@ const (
 	IntentUnknown           Intent = "UNKNOWN"
 )
 
+// TokenUsage records LLM token accounting for per-tenant cost tracking.
+type TokenUsage struct {
+	PromptTokens     int `json:"prompt_tokens,omitempty"`
+	CompletionTokens int `json:"completion_tokens,omitempty"`
+	TotalTokens      int `json:"total_tokens,omitempty"`
+}
+
 // Extraction is the strict, typed output of reading one message.
 type Extraction struct {
 	Intent        Intent             `json:"intent"`
@@ -38,6 +45,7 @@ type Extraction struct {
 	Confidence    map[string]float64 `json:"confidence"`
 	Overall       float64            `json:"overall"` // min confidence over fields this intent requires
 	Extractor     string             `json:"extractor"`
+	Usage         TokenUsage         `json:"usage,omitempty"`
 }
 
 // Extractor reads one message.
@@ -54,6 +62,9 @@ func (e *Extraction) Finalize() {
 	switch e.Intent {
 	case IntentLotReturn:
 		need = []string{"intent", "lot", "returned_units"}
+		if e.RejectedUnits > 0 {
+			need = append(need, "rejected_units")
+		}
 	case IntentVendorBill:
 		need = []string{"intent", "lot", "amount"}
 	case IntentDeliveryConfirmed:
@@ -78,8 +89,8 @@ func (e *Extraction) Finalize() {
 type RuleExtractor struct{}
 
 var (
-	reLot     = regexp.MustCompile(`(?i)\b(M\d{4})\b`)
-	reOrder   = regexp.MustCompile(`(?i)\b(K\d{4})\b`)
+	reLot     = regexp.MustCompile(`(?i)\b(M\d{4,})\b`)
+	reOrder   = regexp.MustCompile(`(?i)\b(K\d{4,})\b`)
 	reChallan = regexp.MustCompile(`(?i)(?:challan|chalan|चालान)\s*(?:no\.?|number|#|:)?\s*(\d{2,})`)
 	reAmount  = regexp.MustCompile(`(?i)(?:₹|rs\.?|inr|rupees?)\s*([\d,]+(?:\.\d{1,2})?)`)
 	reQtyUnit = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(m|mtr|mtrs|meter|meters|metre|metres|मीटर|kurt[aie]s?|kurtis?|pcs|pc|piece|pieces|shirts?|nag|पीस|कुर्ते)\b`)

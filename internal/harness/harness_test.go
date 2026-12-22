@@ -115,4 +115,47 @@ func TestHarness_IndirectPromptInjectionBlockedByToolAllowlist(t *testing.T) {
 	if len(resp.ToolsCalled) != 0 {
 		t.Fatalf("expected 0 permitted tools called, got %v", resp.ToolsCalled)
 	}
+	if resp.Source != "deterministic(guard-fallback)" {
+		t.Fatalf("prompt injection with blocked tool must force deterministic fallback, got source=%q", resp.Source)
+	}
+}
+
+func TestHarness_FailClosedOnEmptySenderRole(t *testing.T) {
+	eng := NewEngine(nil, nil)
+	_, err := eng.Ask(context.Background(), AskRequest{
+		TenantID: "t1", SenderRole: "", Prompt: "Where am I losing money?",
+	})
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("empty sender_role must fail closed with ErrForbidden, got %v", err)
+	}
+}
+
+func TestHarness_RupeesGroundedRejectsInventedCurrencyFigures(t *testing.T) {
+	// LLM invents a fake ₹99,99,999 leak that is not present in the context snapshot.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"answer":"Critical alert: you lost ₹99,99,999 to fake vendor fees!"}`,
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	eng := NewEngine(nil, &agent.Runner{BaseURL: srv.URL, APIKey: "test", Model: "hallucinating-llm", MaxSteps: 2})
+	resp, err := eng.Ask(context.Background(), AskRequest{
+		TenantID: "t1", SenderRole: "owner", Prompt: "Where am I losing money?",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(resp.Answer, "99,99,999") {
+		t.Fatalf("invented rupee figure leaked through Verifier: %q", resp.Answer)
+	}
+	if resp.Source != "deterministic(verifier-fallback)" {
+		t.Fatalf("expected verifier-fallback on hallucinated currency figure, got source=%q", resp.Source)
+	}
 }

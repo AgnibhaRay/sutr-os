@@ -46,10 +46,12 @@ CREATE TABLE orders (
     current_stage    TEXT NOT NULL DEFAULT '',
     assessment       JSONB,
     workflow_id      TEXT NOT NULL DEFAULT '',
+    idempotency_key  TEXT,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, order_code)
 );
+CREATE UNIQUE INDEX idx_orders_tenant_idem ON orders (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 CREATE TABLE karigars (
     id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -129,9 +131,12 @@ CREATE TABLE payments (
     bank_ref        TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (tenant_id, lot_id, stage),          -- one payout per lot per stage, ever
     UNIQUE (tenant_id, idempotency_key)
 );
+-- One active/settled payout per (tenant, lot, stage); rejecting an erroneous
+-- unsolicited vendor bill never locks out the legitimate karigar payout.
+CREATE UNIQUE INDEX idx_payments_active_lot_stage
+    ON payments (tenant_id, lot_id, stage) WHERE status <> 'REJECTED';
 
 CREATE TABLE deliveries (
     id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -317,11 +322,14 @@ CREATE TABLE harness_runs (
     tools_allowed JSONB NOT NULL DEFAULT '[]',
     tools_called  JSONB NOT NULL DEFAULT '[]',
     blocked_tools JSONB NOT NULL DEFAULT '[]',
-    steps         INT NOT NULL DEFAULT 0,
-    latency_ms    INT NOT NULL DEFAULT 0,
-    source        TEXT NOT NULL,
-    verified      BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    steps             INT NOT NULL DEFAULT 0,
+    latency_ms        INT NOT NULL DEFAULT 0,
+    prompt_tokens     INT NOT NULL DEFAULT 0,
+    completion_tokens INT NOT NULL DEFAULT 0,
+    total_tokens      INT NOT NULL DEFAULT 0,
+    source            TEXT NOT NULL,
+    verified          BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TRIGGER harness_runs_append_only BEFORE UPDATE OR DELETE ON harness_runs
     FOR EACH ROW EXECUTE FUNCTION forbid_mutation();
@@ -386,7 +394,42 @@ CREATE TABLE purchase_orders (
     UNIQUE (tenant_id, po_code),
     UNIQUE (tenant_id, idempotency_key)
 );
-CREATE INDEX idx_po_tenant ON purchase_orders (tenant_id, created_at DESC);
+CREATE INDEX idx_po_tenant              ON purchase_orders (tenant_id, created_at DESC);
+CREATE INDEX idx_orders_tenant_status   ON orders (tenant_id, status);
+CREATE INDEX idx_lots_tenant_status     ON lots (tenant_id, status);
+CREATE INDEX idx_lots_tenant_karigar    ON lots (tenant_id, karigar_id);
+CREATE INDEX idx_movements_tenant_lot   ON material_movements (tenant_id, lot_id);
+CREATE INDEX idx_payments_tenant_status ON payments (tenant_id, status);
+CREATE INDEX idx_payments_tenant_upd    ON payments (tenant_id, updated_at DESC);
+CREATE INDEX idx_outbox_tenant_id       ON outbox_messages (tenant_id, id DESC);
+CREATE INDEX idx_findings_tenant_id     ON leak_findings (tenant_id, id DESC);
+CREATE INDEX idx_findings_tenant_order  ON leak_findings (tenant_id, order_id);
+CREATE INDEX idx_invoices_tenant_due    ON invoices (tenant_id, status, due_date);
+
+-- =====================================================================
+-- MULTI-TENANT ROW-LEVEL SECURITY (RLS)
+-- Safe under PgBouncer transaction pooling when app connects as a
+-- NOBYPASSRLS role and sets `SELECT set_config('app.tenant_id', $1, true)`
+-- inside each transaction (Store.InTenantTx).
+-- =====================================================================
+DO $$
+DECLARE tbl TEXT;
+BEGIN
+    FOREACH tbl IN ARRAY ARRAY[
+        'orders','karigars','lots','material_movements','payments','deliveries',
+        'invoices','escalations','agent_events','outbox_messages','leak_findings',
+        'inbox_messages','fabric_stock','stock_movements','agent_memories',
+        'harness_runs','shared_context','agent_messages','purchase_orders'
+    ] LOOP
+        EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tbl);
+        EXECUTE format(
+            'CREATE POLICY tenant_isolation ON %I USING (' ||
+            'COALESCE(current_setting(''app.tenant_id'', true), '''') = '''' ' ||
+            'OR tenant_id = current_setting(''app.tenant_id'', true)::uuid)',
+            tbl
+        );
+    END LOOP;
+END $$;
 CREATE INDEX idx_lots_order         ON lots (tenant_id, order_id);
 CREATE INDEX idx_movements_lot      ON material_movements (lot_id);
 CREATE INDEX idx_payments_order     ON payments (tenant_id, order_id);

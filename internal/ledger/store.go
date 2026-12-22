@@ -63,6 +63,17 @@ func (s *Store) InTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, s.Pool, fn)
 }
 
+// InTenantTx runs fn inside a transaction with transaction-local PostgreSQL RLS
+// context (`SET LOCAL app.tenant_id`), safe under PgBouncer transaction pooling.
+func (s *Store) InTenantTx(ctx context.Context, tenantID string, fn func(tx pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenantID); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+
 // Event is one append-only audit record of an agent decision.
 type Event struct {
 	TenantID  string

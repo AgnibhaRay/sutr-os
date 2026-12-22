@@ -83,29 +83,38 @@ Then open:
 
 | Problem | How `kedon-agent` solves it |
 |---|---|
-| **LLM arithmetic & hallucinations** | LLMs never calculate money or mutate state. `internal/llm.Validate` verifies every extracted lot code, quantity, and rupee amount literally appears in the source text — capping confidence on anything ungrounded so the owner is asked first. |
-| **Double-paying a vendor on crash or retry** | `ReservePayment` writes `PENDING` to Postgres **before** calling the bank. `UNIQUE (tenant_id, lot_id, stage)` blocks concurrent races and second bills; the saved `idempotency_key` goes to the bank so crash retries replay the original receipt. |
-| **Concurrent fabric overselling & cancellations** | `ReserveStock` acquires a ~2ms row-level `SELECT ... FOR UPDATE` lock on the single `(tenant_id, sku)` row (never a global lock or in-memory mutex) and records an append-only `stock_movements` entry. If an order cancels or fails before production starts, a Temporal Saga compensation (`ReleaseStock` in `NewDisconnectedContext`) returns the exact meters to warehouse stock. |
+| **LLM arithmetic & hallucinations** | LLMs never calculate money or mutate state. `internal/llm.Validate` verifies every extracted lot code, quantity, and rupee amount appears as an exact token (stripping lot/challan IDs first so `M0051` never validates `51`) — capping confidence on anything ungrounded (including invented `rejected_units`) so the owner is asked first. Harness verifiers check every `₹` amount against live Postgres snapshots and force deterministic fallback on any blocked tool attempt. |
+| **Double-paying a vendor on crash or retry** | `ReservePayment` writes `PENDING` to Postgres **before** calling the bank. A partial unique index `UNIQUE (tenant_id, lot_id, stage) WHERE status <> 'REJECTED'` blocks concurrent races and duplicate bills (without letting a rejected fraud bill lock out a legitimate payout); the saved `idempotency_key` goes to the bank so crash retries replay the original receipt. |
+| **Concurrent fabric overselling & cancellations** | `ReserveStock` acquires a ~2ms row-level `SELECT ... FOR UPDATE` lock on the single `(tenant_id, sku)` row and records an append-only `stock_movements` entry. If an order cancels or fails before production starts, a Temporal Saga compensation (`ReleaseStock` in `NewDisconnectedContext`) returns the meters — and locks the SKU row to refuse release if a `CONSUME` movement already exists (zero phantom stock). |
 | **Silent fabric leakage / register tampering** | `material_movements` and `stock_movements` are strictly append-only (enforced by the `forbid_mutation()` Postgres trigger). Balances are `SUM`s over `lot_balances`, never mutable `UPDATE`s. |
-| **Production Go concurrency & horizontal scale** | Stateless Go workers run CPU-scaled Temporal activity/workflow/poller pools with graceful drain (`WorkerStopTimeout`), pooled HTTP/TLS transports for LLM calls, tuned `pgxpool` sizing, and `errgroup` parallel fan-out across 9 concurrent Postgres queries on dashboard refreshes. Verified race-free with `go test -race`. |
-| **Company Manager Orchestrator & Shared Context Bus** | `internal/manager` + `FactorySupervisorWorkflow` act as an end-to-end Company Manager across Sales, Fabric, Purchase (`PurchaseWorkflow`), People, Work-Orders, Finance, Dispatch, and Accounts. Every agent publishes live facts to `shared_context` (blackboard) and communicates via append-only `agent_messages` + Temporal Signals (`low_stock → PurchaseWorkflow`, `duplicate_bill → vendor_risk`, live `SignalReassignLot`). Serve directives & queries via `POST /manage`. |
-| **Intent-Scoped Agent Harnesses** | `internal/harness` wraps the engine in dedicated per-intent harnesses (`quote_capacity`, `leak_finance_audit`, `production_plan`, `stock_warehouse`) served via `POST /ask` — enforcing Layer 0 sender-role RBAC, scoped context hydration, least-privilege read-only tool allowlists (defeating indirect prompt injection), deterministic verification, and append-only `harness_runs` telemetry. |
-| **Bounded LLM Agent Loops** | `internal/agent` runs a capped (`MaxSteps = 5`) **think → read-only tool call → propose** loop inside Temporal activities for Exception Triage and Hinglish Comms. Tools are strictly read-only (`get_karigar_candidates`, `recall_memories`, `get_fabric_stock`, `get_factory_snapshot`); deterministic Go validates every proposal against `Policy`. |
+| **Dual task queues, fairness & autoscaling** | `cmd/worker` runs two isolated Temporal workers: `kedon-fleet` (deterministic workflows, ledger, priority-1 payouts) and `kedon-llm` (rate-limited LLM activities via `TaskQueueActivitiesPerSecond` + 25s heartbeats), both with SDK v1.53 **Poller Autoscaling** and per-tenant `temporal.Priority{FairnessKey, PriorityKey}` so one noisy factory never starves 499 others. Verified race-free with `go test -race`. |
+| **Synchronous validated Temporal Updates** | Owner taps (`POST /escalations/{id}/resolve`) and live karigar reassignments use Temporal's synchronous validated Updates (`UpdateOwnerDecision`, `UpdateReassignLot`) so stale/duplicate taps are rejected atomically before writing workflow history (zero TOCTOU split-brain). |
+| **Zero-trust security & payload encryption** | Optional client-side **AES-256-GCM `PayloadCodec`** (`KEDON_ENCRYPTION_KEY`) encrypts all Temporal payloads before they leave the worker/API + enforces a 1.5 MB Claim-Check guardrail. HTTP edge enforces 1 MiB body caps, optional Bearer `KEDON_API_KEY`, WhatsApp `X-Hub-Signature-256` HMAC (`KEDON_WEBHOOK_SECRET`), and **fail-closed RBAC** (missing `sender_role` returns 403 and logs to `harness_runs`). |
+| **Company Manager Orchestrator & Shared Context Bus** | `internal/manager` + `FactorySupervisorWorkflow` act as an end-to-end Company Manager across Sales, Fabric, Purchase (`PurchaseWorkflow`), People, Work-Orders, Finance, Dispatch, and Accounts. Every agent publishes live facts to `shared_context` (blackboard) and communicates via append-only `agent_messages` + Temporal Signals (`low_stock → PurchaseWorkflow`, `duplicate_bill → vendor_risk`, live `UpdateReassignLot`). Serve directives & queries via `POST /manage`. |
+| **Intent-Scoped Agent Harnesses** | `internal/harness` wraps the engine in dedicated per-intent harnesses (`quote_capacity`, `leak_finance_audit`, `production_plan`, `stock_warehouse`) served via `POST /ask` — enforcing fail-closed sender-role RBAC, XML-delimited context hydration, least-privilege read-only tool allowlists (defeating indirect prompt injection), deterministic numeric verification, token usage accounting, and append-only `harness_runs` telemetry. |
+| **Bounded LLM Agent Loops** | `internal/agent` runs a capped (`MaxSteps = 5`, `MaxTokens = 768`, `MaxToolsPerStep = 4`) **think → read-only tool call → propose** loop inside Temporal activities with per-step heartbeats for Exception Triage and Hinglish Comms. Tools are strictly read-only; deterministic Go validates every proposal against `Policy`. |
 | **Multi-Year Entity Workflows & `ContinueAsNew`** | `FactorySupervisorWorkflow` (`supervisor:<tenant>`) runs permanently for each factory. When approaching Temporal's history limit, it drains all buffered signals via `ReceiveAsync` into `PendingSignals` and calls `NewContinueAsNewError` — compacting the log with zero dropped signals. |
-| **Proactive Temporal Schedules** | `internal/schedule` registers 4 durable Temporal Schedules per factory (`Overlap=SKIP`): morning owner standup, fabric stock watchdog, weekly karigar quality review, and overdue buyer invoice chase. |
-| **Long-Term Episodic Memory & Safe Deploys** | `agent_memories` stores deduplicated entity facts over months/years (fed into Triage & Comms prompts). New workflow branches in `LotWorkflow` are gated behind `workflow.GetVersion` so deploying new agent capabilities never breaks in-flight orders during replay. |
-| **Scaling from 1 factory to 500+** | Every table and query is scoped by `tenant_id`, and `TEMPORAL_TASK_QUEUE` supports tenant-sharded worker queues. Each factory's stages, SLAs, shrinkage tolerances, auto-pay limits, and confidence floor live in `tenants.policy` (snapshotted into `OrderWorkflow` at start so mid-flight orders never break when rules change). |
+| **Proactive Temporal Schedules** | `internal/schedule` registers 4 durable Temporal Schedules per factory (`Overlap=SKIP`, `Asia/Kolkata`, staggered jitter to avoid thundering herds): morning owner standup, fabric stock watchdog, weekly karigar quality review, and overdue buyer invoice chase. |
+| **Long-Term Episodic Memory & Safe Deploys** | `agent_memories` stores deduplicated entity facts over months/years (fed into Triage & Comms prompts). Workflow changes are gated behind `workflow.GetVersion` and verified with `worker.NewWorkflowReplayer()` CI tests. |
+| **Scaling from 1 factory to 500+** | Every table has tenant-leading composite indexes and PostgreSQL Row-Level Security (`tenant_isolation` policy + `Store.InTenantTx` `SET LOCAL app.tenant_id` safe for PgBouncer transaction pooling). Each factory's stages, SLAs, shrinkage tolerances, auto-pay limits, and confidence floor live in `tenants.policy` (snapshotted into `OrderWorkflow` at start so mid-flight orders never break when rules change). |
 
 ---
 
-## Optional: Enable a Hosted LLM
+## Optional: Enable Hosted LLM & Production Security Flags
 
-By default, the inbox runs an offline Hinglish rule extractor (`internal/llm/extractor.go`) so the demo runs with zero API keys. To plug in Gemini, OpenAI, or Groq (with automatic fallback to rules + hallucination guard):
+By default, the inbox runs an offline Hinglish rule extractor (`internal/llm/extractor.go`) so the demo runs with zero API keys. Optional production toggles:
 
 ```bash
+# Hosted OpenAI-compatible LLM (Gemini, OpenAI, Groq) with Temporal retries + rule fallback
 export KEDON_LLM_API_KEY="your-key"
 export KEDON_LLM_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai"
 export KEDON_LLM_MODEL="gemini-2.5-flash"
+
+# Zero-trust encryption & HTTP edge guards
+export KEDON_ENCRYPTION_KEY="your-32-byte-secret"   # Client-side AES-256-GCM Temporal PayloadCodec
+export KEDON_API_KEY="your-bearer-token"            # Enforces Authorization: Bearer on /v1/
+export KEDON_WEBHOOK_SECRET="your-wa-hmac-secret"   # Enforces X-Hub-Signature-256 on POST /inbox
+export LLM_ACTIVITIES_PER_SECOND="10"               # Server-side rate cap on kedon-llm queue
 ```
 
 ---
@@ -114,23 +123,24 @@ export KEDON_LLM_MODEL="gemini-2.5-flash"
 
 ```text
 cmd/
-  api/          HTTP API (graceful shutdown) + embedded Company Manager Console
-  worker/       CPU-scaled Temporal worker hosting all 7 agent workflows + schedules
+  api/          HTTP API (graceful shutdown, HMAC/Bearer guards, Temporal-first inbox) + Console
+  worker/       Dual autoscaled Temporal workers (kedon-fleet + rate-limited kedon-llm) + schedules
   sim/          Black-box Hinglish karigar & buyer simulator
 internal/
   domain/       Pure Go policy, pricing, karigar ranking, reconciliation (zero I/O)
-  ledger/       Tuned pgxpool store (append-only ledgers, stock locks, memory, blackboard, bus, POs)
+  codec/        Client-side AES-256-GCM Temporal PayloadCodec + 1.5 MB Claim-Check guard
+  ledger/       Tuned pgxpool store (append-only ledgers, stock locks, RLS InTenantTx, blackboard, bus, POs)
   bank/         Idempotent payout gateway boundary + Postgres-backed mock bank
-  llm/          Hinglish extractor, OpenAI-compatible client, hallucination guard
-  agent/        Bounded tool-calling LLM loops (Exception Triage & Comms agents)
-  harness/      Intent-scoped read-only harnesses with RBAC + telemetry
+  llm/          Hinglish extractor, OpenAI-compatible client, token-boundary hallucination guard
+  agent/        Bounded tool-calling LLM loops (Exception Triage & Comms agents + token accounting)
+  harness/      Intent-scoped read-only harnesses with fail-closed RBAC, numeric verifier + telemetry
   manager/      End-to-end Company Manager Orchestrator (directives + handoff bus)
-  schedule/     Idempotent Temporal Schedule bootstrapper
-  activities/   Idempotent Temporal activities + Chaos crash injector
+  schedule/     Idempotent Temporal Schedule bootstrapper (IST timezone + anti-thundering-herd jitter)
+  activities/   Idempotent Temporal activities (with heartbeats) + Chaos crash injector
   workflow/     Order, Lot, Payment, Dispatch, Purchase, Inbox, and FactorySupervisor workflows
   api/          HTTP routes + live dark-mode Mission-Control Console
 migrations/
-  001_init.sql       Schema, constraints, views, append-only triggers
+  001_init.sql       Schema, constraints, partial payment index, composite indexes, RLS, append-only triggers
   002_seed_demo.sql  Demo factory + 7 karigars + fabric stock + initial context
 VERIFICATION.md      Independent 8-part verification & performance audit protocol
 CLAUDE.md / AGENTS.md  Auto-discovered audit instructions for Claude Code & coding agents

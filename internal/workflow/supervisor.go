@@ -48,7 +48,7 @@ func SupervisorWorkflowID(tenantID string) string { return "supervisor:" + tenan
 //  3. Before calling ContinueAsNew, drains EVERY buffered signal with
 //     ch.ReceiveAsync so zero signals are ever dropped during handoff.
 func FactorySupervisorWorkflow(ctx workflow.Context, st SupervisorState) error {
-	ctx = withActivityDefaults(ctx)
+	ctx = withTenantPriority(withActivityDefaults(ctx), st.TenantID, 5)
 	if st.MaxEventsPerRun <= 0 {
 		st.MaxEventsPerRun = 200
 	}
@@ -257,7 +257,14 @@ func FactorySupervisorWorkflow(ctx workflow.Context, st SupervisorState) error {
 		}
 
 		var ev SupervisorEvent
-		ch.Receive(ctx, &ev)
+		var got bool
+		sel := workflow.NewSelector(ctx)
+		sel.AddReceive(ch, func(c workflow.ReceiveChannel, _ bool) { c.Receive(ctx, &ev); got = true })
+		sel.AddReceive(ctx.Done(), func(workflow.ReceiveChannel, bool) {})
+		sel.Select(ctx)
+		if !got || ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err := handle(ev); err != nil {
 			return err
 		}

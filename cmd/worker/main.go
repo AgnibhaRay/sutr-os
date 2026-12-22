@@ -1,5 +1,10 @@
-// Command worker runs the Kedon agent fleet. Run several for horizontal scale;
-// kill any of them at any time — Temporal reassigns the work and nothing is lost.
+// Command worker runs the Kedon agent fleet across two isolated Temporal task
+// queues:
+//   - kedon-fleet (core): deterministic workflows, Postgres ledger & bank payouts
+//   - kedon-llm   (llm):  rate-limited LLM extraction & bounded agent loops
+//
+// Pollers autoscale dynamically via Temporal SDK v1.53 PollerBehaviorAutoscaling,
+// and WorkerStopTimeout exceeds the longest activity timeout for zero-drop deploys.
 package main
 
 import (
@@ -8,16 +13,21 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
+	"syscall"
 	"time"
 
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	tlog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/worker"
 
 	"github.com/AryaMajumder38/kedon-agent/internal/activities"
 	"github.com/AryaMajumder38/kedon-agent/internal/agent"
 	"github.com/AryaMajumder38/kedon-agent/internal/bank"
+	"github.com/AryaMajumder38/kedon-agent/internal/codec"
 	"github.com/AryaMajumder38/kedon-agent/internal/config"
 	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
 	"github.com/AryaMajumder38/kedon-agent/internal/llm"
@@ -36,7 +46,15 @@ func main() {
 	}
 	defer store.Close()
 
-	c, err := dialTemporal(cfg)
+	dc, err := codec.DataConverter(cfg.EncryptionKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if cfg.EncryptionKey != "" {
+		slog.Info("temporal client-side AES-256-GCM payload encryption enabled")
+	}
+
+	c, err := dialTemporal(cfg, dc)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -45,7 +63,6 @@ func main() {
 	var extractor llm.Extractor = llm.RuleExtractor{}
 	var agentRunner *agent.Runner
 	if cfg.LLMAPIKey != "" {
-		// Pooled HTTP transport so hundreds of concurrent inbox/agent activities reuse TLS connections.
 		httpClient := &http.Client{
 			Timeout: 25 * time.Second,
 			Transport: &http.Transport{
@@ -55,17 +72,24 @@ func main() {
 			},
 		}
 		extractor = llm.Chain{
-			Primary:  &llm.OpenAICompatible{BaseURL: cfg.LLMBaseURL, APIKey: cfg.LLMAPIKey, Model: cfg.LLMModel, HTTP: httpClient},
-			Fallback: llm.RuleExtractor{},
+			Primary:            &llm.OpenAICompatible{BaseURL: cfg.LLMBaseURL, APIKey: cfg.LLMAPIKey, Model: cfg.LLMModel, HTTP: httpClient},
+			Fallback:           llm.RuleExtractor{},
+			PropagateTransient: true, // let Temporal retry transient 429/5xx before final-attempt fallback
 		}
 		agentRunner = &agent.Runner{
-			BaseURL:  cfg.LLMBaseURL,
-			APIKey:   cfg.LLMAPIKey,
-			Model:    cfg.LLMModel,
-			MaxSteps: 5,
-			HTTP:     httpClient,
+			BaseURL:         cfg.LLMBaseURL,
+			APIKey:          cfg.LLMAPIKey,
+			Model:           cfg.LLMModel,
+			MaxSteps:        5,
+			MaxTokens:       768,
+			MaxToolsPerStep: 4,
+			HTTP:            httpClient,
+			OnStep: func(ctx context.Context, step int) {
+				defer func() { _ = recover() }()
+				activity.RecordHeartbeat(ctx, step)
+			},
 		}
-		slog.Info("LLM extraction + bounded agent loops enabled", "model", cfg.LLMModel, "fallback", "rules+heuristics")
+		slog.Info("LLM extraction + bounded agent loops enabled", "model", cfg.LLMModel, "llm_queue", cfg.TaskQueueLLM)
 	} else {
 		slog.Info("LLM offline mode: Hinglish rules + memory-backed heuristic agents (set KEDON_LLM_API_KEY for hosted LLM)")
 	}
@@ -81,54 +105,79 @@ func main() {
 		slog.Warn("💥 CHAOS MODE: this worker will kill itself right after its first bank transfer")
 	}
 
-	// Production worker pool: Go's M:N goroutine scheduler lets one binary safely
-	// multiplex hundreds of concurrent workflows and I/O-bound activities with
-	// explicit backpressure and graceful drain on SIGINT/SIGTERM.
-	w := worker.New(c, cfg.TaskQueue, worker.Options{
+	// 1. Core Worker (fast deterministic workflows, Postgres ledger, bank payouts).
+	coreWorker := worker.New(c, cfg.TaskQueue, worker.Options{
 		MaxConcurrentActivityExecutionSize:     cfg.WorkerMaxActivity,
 		MaxConcurrentWorkflowTaskExecutionSize: cfg.WorkerMaxWorkflow,
-		MaxConcurrentActivityTaskPollers:       cfg.WorkerActivityPoll,
-		MaxConcurrentWorkflowTaskPollers:       cfg.WorkerWorkflowPoll,
-		WorkerStopTimeout:                      15 * time.Second,
+		WorkflowTaskPollerBehavior:             worker.NewPollerBehaviorAutoscaling(worker.PollerBehaviorAutoscalingOptions{InitialNumberOfPollers: 4, MinimumNumberOfPollers: 2, MaximumNumberOfPollers: 32}),
+		ActivityTaskPollerBehavior:             worker.NewPollerBehaviorAutoscaling(worker.PollerBehaviorAutoscalingOptions{InitialNumberOfPollers: 4, MinimumNumberOfPollers: 2, MaximumNumberOfPollers: 32}),
+		WorkerStopTimeout:                      55 * time.Second,
 	})
-	w.RegisterWorkflow(workflow.OrderWorkflow)
-	w.RegisterWorkflow(workflow.LotWorkflow)
-	w.RegisterWorkflow(workflow.PaymentWorkflow)
-	w.RegisterWorkflow(workflow.DispatchWorkflow)
-	w.RegisterWorkflow(workflow.PurchaseWorkflow)
-	w.RegisterWorkflow(workflow.InboxWorkflow)
-	w.RegisterWorkflow(workflow.FactorySupervisorWorkflow)
-	w.RegisterWorkflow(workflow.SupervisorTriggerWorkflow)
-	w.RegisterActivity(acts)
+	coreWorker.RegisterWorkflow(workflow.OrderWorkflow)
+	coreWorker.RegisterWorkflow(workflow.LotWorkflow)
+	coreWorker.RegisterWorkflow(workflow.PaymentWorkflow)
+	coreWorker.RegisterWorkflow(workflow.DispatchWorkflow)
+	coreWorker.RegisterWorkflow(workflow.PurchaseWorkflow)
+	coreWorker.RegisterWorkflow(workflow.InboxWorkflow)
+	coreWorker.RegisterWorkflow(workflow.FactorySupervisorWorkflow)
+	coreWorker.RegisterWorkflow(workflow.SupervisorTriggerWorkflow)
+	coreWorker.RegisterActivity(acts)
 
-	// Bootstrap permanent FactorySupervisorWorkflow + proactive Temporal Schedules per factory.
-	if tenants, err := store.ListTenants(context.Background()); err == nil {
-		for _, t := range tenants {
-			demoMode := t.Policy.DaySeconds > 0 && t.Policy.DaySeconds < 3600
-			if err := schedule.EnsureFactoryAutonomousLoops(context.Background(), c, cfg.TaskQueue, t.ID, demoMode); err != nil {
-				slog.Warn("schedule bootstrap failed", "tenant", t.ID, "err", err)
+	// 2. Dedicated LLM Worker (isolated rate-limited queue so slow LLM calls never starve payouts).
+	llmWorker := worker.New(c, cfg.TaskQueueLLM, worker.Options{
+		DisableWorkflowWorker:              true,
+		MaxConcurrentActivityExecutionSize: max(8, cfg.WorkerMaxActivity/4),
+		TaskQueueActivitiesPerSecond:       cfg.LLMRateLimit,
+		ActivityTaskPollerBehavior:         worker.NewPollerBehaviorAutoscaling(worker.PollerBehaviorAutoscalingOptions{InitialNumberOfPollers: 2, MinimumNumberOfPollers: 1, MaximumNumberOfPollers: 16}),
+		WorkerStopTimeout:                  95 * time.Second,
+	})
+	llmWorker.RegisterActivity(acts)
+
+	if cfg.BootstrapSchedules {
+		if tenants, err := store.ListTenants(context.Background()); err == nil {
+			for _, t := range tenants {
+				demoMode := t.Policy.DaySeconds > 0 && t.Policy.DaySeconds < 3600
+				if err := schedule.EnsureFactoryAutonomousLoops(context.Background(), c, cfg.TaskQueue, t.ID, demoMode); err != nil {
+					slog.Warn("schedule bootstrap failed", "tenant", t.ID, "err", err)
+				}
 			}
 		}
 	}
 
-	slog.Info("kedon fleet worker started",
-		"task_queue", cfg.TaskQueue,
+	if err := coreWorker.Start(); err != nil {
+		log.Fatal(err)
+	}
+	if err := llmWorker.Start(); err != nil {
+		coreWorker.Stop()
+		log.Fatal(err)
+	}
+
+	slog.Info("kedon fleet workers started",
+		"core_queue", cfg.TaskQueue,
+		"llm_queue", cfg.TaskQueueLLM,
+		"llm_rps", cfg.LLMRateLimit,
 		"temporal", cfg.TemporalAddress,
 		"gomaxprocs", runtime.GOMAXPROCS(0),
 		"max_activities", cfg.WorkerMaxActivity,
 		"max_workflows", cfg.WorkerMaxWorkflow,
-		"activity_pollers", cfg.WorkerActivityPoll,
+		"poller_autoscaling", true,
 	)
-	if err := w.Run(worker.InterruptCh()); err != nil {
-		log.Fatal(err)
-	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	<-sigCh
+
+	slog.Info("draining core and llm workers gracefully")
+	llmWorker.Stop()
+	coreWorker.Stop()
 }
 
-func dialTemporal(cfg config.Config) (client.Client, error) {
+func dialTemporal(cfg config.Config, dc converter.DataConverter) (client.Client, error) {
 	opts := client.Options{
-		HostPort:  cfg.TemporalAddress,
-		Namespace: cfg.Namespace,
-		Logger:    tlog.NewStructuredLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))),
+		HostPort:      cfg.TemporalAddress,
+		Namespace:     cfg.Namespace,
+		DataConverter: dc,
+		Logger:        tlog.NewStructuredLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))),
 	}
 	var err error
 	for range 20 {

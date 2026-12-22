@@ -71,3 +71,58 @@ func TestChain_FallsBackWhenModelIsDown(t *testing.T) {
 		t.Fatalf("expected rule fallback, got %+v %v", e, err)
 	}
 }
+
+func TestValidate_TokenBoundaryRejectsSubstringMatches(t *testing.T) {
+	raw := "Lot M0051 challan 224198 returned 10 pcs"
+	for _, bogus := range []float64{51, 98, 224, 2} {
+		e := Extraction{
+			Intent: IntentLotReturn, LotCode: "M0051", ReturnedUnits: bogus,
+			Confidence: map[string]float64{"intent": 0.99, "lot": 0.99, "returned_units": 0.99},
+		}
+		got := Validate(e, raw)
+		if got.Overall > 0.3 {
+			t.Fatalf("substring hallucination %.0f inside %q must cap confidence, got %.2f", bogus, raw, got.Overall)
+		}
+	}
+	grounded := Validate(Extraction{
+		Intent: IntentLotReturn, LotCode: "M0051", ReturnedUnits: 10,
+		Confidence: map[string]float64{"intent": 0.99, "lot": 0.99, "returned_units": 0.99},
+	}, raw)
+	if grounded.Overall < 0.95 {
+		t.Fatalf("exact quantity token 10 must preserve confidence, got %.2f", grounded.Overall)
+	}
+}
+
+func TestValidate_HallucinatedRejectedUnitsCapsOverallConfidence(t *testing.T) {
+	e := Extraction{
+		Intent: IntentLotReturn, LotCode: "M0052", ReturnedUnits: 100, RejectedUnits: 5,
+		Confidence: map[string]float64{"intent": 0.99, "lot": 0.99, "returned_units": 0.99, "rejected_units": 0.99},
+	}
+	got := Validate(e, "Rafiq ne M0052 ke 100 kurte wapas diye")
+	if got.Overall > 0.3 {
+		t.Fatalf("invented rejected_units must drop Overall <= 0.30, got %.2f (conf=%+v)", got.Overall, got.Confidence)
+	}
+}
+
+type transientErrExtractor struct{ code int }
+
+func (f transientErrExtractor) Extract(context.Context, string) (Extraction, error) {
+	return Extraction{}, &HTTPError{StatusCode: f.code, Body: "rate limited"}
+}
+
+func TestChain_PropagateTransientForTemporalRetry(t *testing.T) {
+	_, err := Chain{
+		Primary: transientErrExtractor{code: 429}, Fallback: RuleExtractor{}, PropagateTransient: true,
+	}.Extract(context.Background(), "Rafiq ne M0052 ke 110 kurte wapas diye")
+	if err == nil || !IsTransientError(err) {
+		t.Fatalf("expected transient 429 propagated to Temporal, got %v", err)
+	}
+
+	// Non-retryable 400 still falls back to rules immediately.
+	e, err := Chain{
+		Primary: transientErrExtractor{code: 400}, Fallback: RuleExtractor{}, PropagateTransient: true,
+	}.Extract(context.Background(), "Rafiq ne M0052 ke 110 kurte wapas diye")
+	if err != nil || e.Extractor != "rules" || e.ReturnedUnits != 110 {
+		t.Fatalf("expected immediate rule fallback on 400, got %+v %v", e, err)
+	}
+}

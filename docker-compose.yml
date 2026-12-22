@@ -43,6 +43,9 @@ services:
       KEDON_LLM_API_KEY: ${KEDON_LLM_API_KEY:-}
       KEDON_LLM_BASE_URL: ${KEDON_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
       KEDON_LLM_MODEL: ${KEDON_LLM_MODEL:-gemini-2.5-flash}
+      KEDON_ENCRYPTION_KEY: ${KEDON_ENCRYPTION_KEY:-}
+      KEDON_API_KEY: ${KEDON_API_KEY:-}
+      KEDON_WEBHOOK_SECRET: ${KEDON_WEBHOOK_SECRET:-}
     ports:
       - "8080:8080"
     restart: unless-stopped
@@ -63,6 +66,10 @@ services:
       KEDON_LLM_API_KEY: ${KEDON_LLM_API_KEY:-}
       KEDON_LLM_BASE_URL: ${KEDON_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
       KEDON_LLM_MODEL: ${KEDON_LLM_MODEL:-gemini-2.5-flash}
+      KEDON_ENCRYPTION_KEY: ${KEDON_ENCRYPTION_KEY:-}
+      KEDON_BOOTSTRAP_SCHEDULES: ${KEDON_BOOTSTRAP_SCHEDULES:-true}
+      TEMPORAL_LLM_TASK_QUEUE: ${TEMPORAL_LLM_TASK_QUEUE:-kedon-llm}
+      LLM_ACTIVITIES_PER_SECOND: ${LLM_ACTIVITIES_PER_SECOND:-10}
     restart: unless-stopped
 
   # Full animated demo with zero Go installed: `docker compose --profile demo up --build`

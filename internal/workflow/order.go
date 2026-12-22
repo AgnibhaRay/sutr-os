@@ -53,7 +53,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 	if err := workflow.SetQueryHandler(ctx, QueryState, func() (*OrderState, error) { return st, nil }); err != nil {
 		return OrderResult{}, err
 	}
-	ctx = withActivityDefaults(ctx)
+	ctx = withTenantPriority(withActivityDefaults(ctx), in.TenantID, 3)
 	if err := in.Policy.Validate(); err != nil {
 		return OrderResult{}, temporal.NewNonRetryableApplicationError(err.Error(), "BadPolicy", err)
 	}
@@ -64,15 +64,16 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 	neededMeters := math.Round(float64(in.Quantity)*in.Policy.FabricMetersPerPiece*100) / 100
 	reserveKey := "reserve:" + in.OrderID
 
-	// Saga state + compensation: if anything aborts after stock is reserved and
-	// before it is consumed, release the meters back to the warehouse.
-	stockReserved, stockConsumed := false, false
+	// Saga state + compensation: registered BEFORE ReserveStock executes so even
+	// if cancellation arrives mid-ReserveStock commit, idempotent ReleaseStock
+	// cleans up safely (and ReleaseStock refuses to release if CONSUME exists).
+	reserveAttempted, stockReserved, stockConsumed := false, false, false
 	compensateStock := func(reason string) {
-		if !stockReserved || stockConsumed {
+		if !reserveAttempted || stockConsumed {
 			return
 		}
 		discCtx, _ := workflow.NewDisconnectedContext(ctx)
-		discCtx = withActivityDefaults(discCtx)
+		discCtx = withTenantPriority(withActivityDefaults(discCtx), in.TenantID, 1)
 		var released bool
 		_ = workflow.ExecuteActivity(discCtx, acts.ReleaseStock, activities.StockInput{
 			TenantID: in.TenantID, OrderID: in.OrderID, OrderCode: in.OrderCode,
@@ -84,14 +85,17 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 		}
 	}
 
-	// Listen for external buyer/owner cancellation signal.
-	cancelled := false
+	// Listen for external buyer/owner cancellation signal (ignored once dispatched).
+	cancelled, dispatched := false, false
 	cancelReason := ""
 	runCtx, cancelRun := workflow.WithCancel(ctx)
 	workflow.Go(ctx, func(gctx workflow.Context) {
 		ch := workflow.GetSignalChannel(gctx, SignalCancelOrder)
 		var reason string
 		ch.Receive(gctx, &reason)
+		if dispatched {
+			return // already shipped; do not cancel or forfeit invoicing
+		}
 		cancelled = true
 		if reason == "" {
 			reason = "cancelled by buyer/owner"
@@ -101,11 +105,16 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 	})
 	defer cancelRun()
 
+	isCancelled := func() bool { return cancelled || ctx.Err() != nil }
+
 	handleCancel := func() (OrderResult, error) {
+		if cancelReason == "" {
+			cancelReason = "workflow cancelled"
+		}
 		compensateStock(cancelReason)
 		discCtx, _ := workflow.NewDisconnectedContext(ctx)
-		discCtx = withActivityDefaults(discCtx)
-		msg := fmt.Sprintf("Order %s cancelled (%s). Reserved fabric released.", in.OrderCode, cancelReason)
+		discCtx = withTenantPriority(withActivityDefaults(discCtx), in.TenantID, 1)
+		msg := fmt.Sprintf("Order %s cancelled (%s). Reserved fabric released if unconsumed.", in.OrderCode, cancelReason)
 		st.Status, st.Stage = domain.OrderCancelled, ""
 		st.add(ctx, domain.AgentOrder, "%s", msg)
 		err := workflow.ExecuteActivity(discCtx, acts.SetOrderStatus, activities.StatusInput{
@@ -126,7 +135,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 	// 1. Sales/Order agent: price and schedule it. Pure arithmetic, no LLM.
 	var as domain.Assessment
 	if err := workflow.ExecuteActivity(runCtx, acts.AssessOrder, activities.AssessInput{Order: in, Now: workflow.Now(ctx)}).Get(runCtx, &as); err != nil {
-		if cancelled {
+		if isCancelled() {
 			return handleCancel()
 		}
 		return OrderResult{}, err
@@ -144,7 +153,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 			DedupeKey: "order-approval:" + in.OrderID,
 		}, &st.WaitingOn)
 		if err != nil {
-			if cancelled {
+			if isCancelled() {
 				return handleCancel()
 			}
 			return OrderResult{}, err
@@ -160,13 +169,14 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 	// so two concurrent orders can never oversell the same roll.
 	if neededMeters > 0 {
 		for restockRound := 1; ; restockRound++ {
+			reserveAttempted = true
 			var res ledger.StockReservationResult
 			err := workflow.ExecuteActivity(runCtx, acts.ReserveStock, activities.StockInput{
 				TenantID: in.TenantID, OrderID: in.OrderID, OrderCode: in.OrderCode,
 				SKU: sku, Meters: neededMeters, IdempotencyKey: reserveKey,
 			}).Get(runCtx, &res)
 			if err != nil {
-				if cancelled {
+				if isCancelled() {
 					return handleCancel()
 				}
 				return OrderResult{}, err
@@ -174,7 +184,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 			if res.Reserved {
 				stockReserved, st.StockReserved = true, true
 				st.add(ctx, domain.AgentFabric, "Reserved %.2f m of %s (%.2f m left)", neededMeters, sku, res.AvailableAfter)
-				if res.LowStockAlert && workflow.GetVersion(ctx, "order-bus-comms", workflow.DefaultVersion, 1) >= 1 {
+				if res.LowStockAlert && workflow.GetVersion(ctx, "order-bus-low-stock", workflow.DefaultVersion, 1) >= 1 {
 					detail := fmt.Sprintf("Order %s pushed %s down to %.2f m (below reorder point)", in.OrderCode, sku, res.AvailableAfter)
 					publishContext(runCtx, activities.PublishContextInput{
 						TenantID:    in.TenantID,
@@ -215,7 +225,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 				DedupeKey: fmt.Sprintf("stock-short:%s:%d", in.OrderID, restockRound),
 			}, &st.WaitingOn)
 			if err != nil {
-				if cancelled {
+				if isCancelled() {
 					return handleCancel()
 				}
 				return OrderResult{}, err
@@ -230,7 +240,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 				SKU: sku, Meters: math.Ceil(res.ShortBy) + 200,
 				IdempotencyKey: fmt.Sprintf("restock:%s:%d", in.OrderID, restockRound),
 			}).Get(runCtx, &availAfter); err != nil {
-				if cancelled {
+				if isCancelled() {
 					return handleCancel()
 				}
 				return OrderResult{}, err
@@ -239,7 +249,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 		}
 	}
 
-	if cancelled {
+	if isCancelled() {
 		return handleCancel()
 	}
 
@@ -249,7 +259,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 		if err := status(domain.OrderInProgress, stage.Name, domain.AgentOrder,
 			fmt.Sprintf("Stage %d/%d: %s — %d pcs.", i+1, len(in.Policy.Stages), stage.Name, pieces),
 			"stage:"+in.OrderID+":"+stage.Name); err != nil {
-			if cancelled {
+			if isCancelled() {
 				return handleCancel()
 			}
 			compensateStock("stage setup failed")
@@ -260,7 +270,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 			TenantID: in.TenantID, OrderID: in.OrderID, OrderCode: in.OrderCode, Stage: stage, PiecesIn: pieces,
 			SLADueAt: workflow.Now(ctx).Add(in.Policy.Days(stage.SLADays)),
 		}).Get(runCtx, &lots); err != nil {
-			if cancelled {
+			if isCancelled() {
 				return handleCancel()
 			}
 			compensateStock("stage planning failed")
@@ -273,7 +283,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 				TenantID: in.TenantID, OrderID: in.OrderID, OrderCode: in.OrderCode,
 				SKU: sku, Meters: neededMeters, IdempotencyKey: "consume:" + in.OrderID,
 			}).Get(runCtx, nil); err != nil {
-				if cancelled {
+				if isCancelled() {
 					return handleCancel()
 				}
 				compensateStock("stock consume failed")
@@ -295,7 +305,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 		for _, f := range futures {
 			var r LotResult
 			if err := f.Get(runCtx, &r); err != nil {
-				if cancelled {
+				if isCancelled() {
 					return handleCancel()
 				}
 				return OrderResult{}, err
@@ -309,27 +319,33 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 		pieces = sr.PiecesOut
 		st.Pieces = pieces
 		if pieces == 0 {
-			return OrderResult{Status: st.Status}, temporal.NewNonRetryableApplicationError(
+			_ = status(domain.OrderRejected, stage.Name, domain.AgentOrder,
+				"Order "+in.OrderCode+" failed: zero pieces survived stage "+stage.Name+".", "zero-pieces:"+in.OrderID)
+			return OrderResult{Status: domain.OrderRejected}, temporal.NewNonRetryableApplicationError(
 				"no pieces survived stage "+stage.Name, "NothingLeft", nil)
 		}
 	}
 
 	// 5. Dispatch agent: QC gate, ship, wait for delivery, invoice.
+	// Once dispatch begins, cancellation is blocked so shipped goods are still invoiced.
+	dispatched = true
 	st.Stage = "dispatch"
 	var dr DispatchResult
-	dctx := workflow.WithChildOptions(runCtx, workflow.ChildWorkflowOptions{WorkflowID: "dispatch:" + in.OrderID})
+	dctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{WorkflowID: "dispatch:" + in.OrderID})
 	if err := workflow.ExecuteChildWorkflow(dctx, DispatchWorkflow, DispatchInput{
 		TenantID: in.TenantID, OrderID: in.OrderID, OrderCode: in.OrderCode, ItemName: in.ItemName,
 		BuyerName: in.BuyerName, BuyerPhone: in.BuyerPhone, Ordered: in.Quantity, Ready: pieces,
 		UnitPricePaise: in.UnitPricePaise, Policy: in.Policy,
-	}).Get(runCtx, &dr); err != nil {
-		if cancelled {
-			return handleCancel()
-		}
+	}).Get(ctx, &dr); err != nil {
 		return OrderResult{}, err
 	}
 	if dr.Status != domain.OrderDelivered {
 		st.Status = dr.Status
+		_ = workflow.ExecuteActivity(ctx, acts.SetOrderStatus, activities.StatusInput{
+			TenantID: in.TenantID, OrderID: in.OrderID, Status: dr.Status, Stage: "hold",
+			Agent: domain.AgentDispatch, Message: "Order " + in.OrderCode + " held at QC before dispatch.",
+			DedupeKey: "hold-status:" + in.OrderID,
+		}).Get(ctx, nil)
 		return OrderResult{Status: dr.Status, Pieces: pieces}, nil
 	}
 
@@ -342,7 +358,7 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 	}
 	st.Status, st.Stage = domain.OrderDelivered, "closed"
 	st.add(ctx, domain.AgentAccounts, "Closed. You keep %s", domain.Rupees(pnl.ProfitPaise))
-	if workflow.GetVersion(ctx, "order-bus-comms", workflow.DefaultVersion, 1) >= 1 {
+	if workflow.GetVersion(ctx, "order-bus-delivered", workflow.DefaultVersion, 1) >= 1 {
 		summary := fmt.Sprintf("Order %s delivered to %s (%d pcs). Profit %s.", in.OrderCode, in.BuyerName, dr.Pieces, domain.Rupees(pnl.ProfitPaise))
 		publishContext(ctx, activities.PublishContextInput{
 			TenantID:    in.TenantID,

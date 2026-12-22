@@ -14,12 +14,13 @@ This document is written for an engineer or coding agent (e.g., Claude Code) rev
 3. **Shared context & inter-agent communication:** Specialist agents (`sales`, `fabric`, `purchase`, `people`, `work-order`, `finance`, `dispatch`, `accounts`, `triage`, `manager`) publish structured facts to `shared_context` (blackboard) and communicate via an append-only `agent_messages` bus plus Temporal Signals.
 4. **Multi-tenant ready schema:** Every table is scoped by `tenant_id`, and factory-specific pipelines/limits live in `tenants.policy` (JSONB, snapshotted per order).
 
-### Honest Scope (Real vs. Simulated in v1)
+### Honest Scope (Real vs. Simulated)
 To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
-- **Real:** PostgreSQL 17 schema, triggers, `FOR UPDATE` locks, `UNIQUE` constraints, Temporal Server 1.33 workflows/signals/queries/schedules/`ContinueAsNew`/`GetVersion`, Go `errgroup` concurrency, HTTP API, RBAC, tool allowlist enforcement, OpenAI-compatible LLM & tool-calling client.
-- **Simulated:**
+- **Real:** PostgreSQL 17 schema, append-only triggers, `FOR UPDATE` stock locks (with post-consume Saga refusal), partial unique payment index (`WHERE status <> 'REJECTED'`), tenant-leading composite indexes, PostgreSQL RLS policies (`tenant_isolation` + PgBouncer-safe `Store.InTenantTx`), Temporal Server 1.33 dual-queue workers (`kedon-fleet` + rate-limited `kedon-llm`), Poller Autoscaling, per-tenant `temporal.Priority{FairnessKey, PriorityKey}`, synchronous validated Temporal Updates (`UpdateOwnerDecision`, `UpdateReassignLot`), `ContinueAsNew`, `GetVersion`, `WorkflowReplayer`, client-side AES-256-GCM `PayloadCodec`, Go `errgroup` concurrency, HTTP API (with 1 MiB body limits, optional Bearer auth & WhatsApp `X-Hub-Signature-256` HMAC, Temporal-first inbox), fail-closed RBAC, token-boundary hallucination guard, OpenAI-compatible LLM & tool-calling client with token accounting.
+- **Simulated / Deferred for Production Rollout:**
   - **Bank payouts:** `internal/bank/bank.go` uses `MockGateway` backed by a separate `mockbank.transfers` Postgres schema (enforcing the same idempotency contract as RazorpayX/Stripe) instead of a live bank API.
-  - **WhatsApp transport:** Outbound messages are persisted to `outbox_messages`; inbound messages arrive via `POST /v1/tenants/{tenant}/inbox` instead of Meta Cloud API webhooks.
+  - **WhatsApp transport:** Outbound messages are persisted to `outbox_messages`; inbound messages arrive via `POST /v1/tenants/{tenant}/inbox` (supports Meta `X-Hub-Signature-256` HMAC when `KEDON_WEBHOOK_SECRET` is set) instead of live Meta Cloud API webhooks.
+  - **Postgres RLS role in local dev:** RLS policies are enabled on all 19 tenant tables, and `Store.InTenantTx` sets transaction-local `app.tenant_id`, while the local `docker-compose.yml` connects as the `kedon` table owner/superuser for zero-friction setup; production deployment should connect as a `NOBYPASSRLS` application role behind PgBouncer.
   - **Offline LLM mode:** When `KEDON_LLM_API_KEY` is unset, extraction uses deterministic Hinglish rules (`internal/llm/extractor.go`) and agents use memory-backed heuristics (`internal/agent/factory_agents.go`). Set `KEDON_LLM_API_KEY` (+ optional `KEDON_LLM_BASE_URL`, `KEDON_LLM_MODEL`) to test with a real hosted LLM.
   - **Time compression:** Seeded demo tenant sets `policy.day_seconds = 6` (1 factory day = 6 seconds) so weeks of timers can be observed in minutes.
 
@@ -29,20 +30,21 @@ To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
 
 | Path | Responsibility |
 |---|---|
-| `migrations/001_init.sql` | All tables, `CHECK`/`UNIQUE` constraints, `lot_balances` view, and `forbid_mutation()` append-only triggers on `material_movements`, `stock_movements`, `agent_events`, `agent_messages`, `harness_runs`, `mockbank.transfers` |
+| `migrations/001_init.sql` | All tables, `CHECK`/partial `UNIQUE` constraints, tenant-leading composite indexes, PostgreSQL RLS policies, `lot_balances` view, and `forbid_mutation()` append-only triggers |
 | `migrations/002_seed_demo.sql` | Demo tenant (`11111111-1111-1111-1111-111111111111`), 7 karigars, 2 fabric SKUs, initial memories & shared context |
 | `internal/domain/` | Zero-I/O pure Go rules: `AssessOrder`, `AssignWork`, `Reconcile`, `PiecesOut`, `Payout`, `Policy.Validate` |
-| `internal/ledger/` | Tuned `pgxpool` store: orders, lots, append-only material ledger, `ReservePayment`, `ReserveStock` (`FOR UPDATE`) + `ReleaseStock` Saga, episodic `agent_memories`, `shared_context`, `agent_messages`, `purchase_orders`, `harness_runs`, parallel `errgroup` `Dashboard` |
+| `internal/codec/` | Client-side AES-256-GCM Temporal `PayloadCodec` + 1.5 MB Claim-Check threshold guard |
+| `internal/ledger/` | Tuned `pgxpool` store: idempotent orders, lots, append-only material ledger, `ReservePayment`, `ReserveStock` (`FOR UPDATE`) + post-consume-guarded `ReleaseStock` Saga, `InTenantTx` RLS helper, episodic `agent_memories`, `shared_context`, `agent_messages`, `purchase_orders`, `harness_runs` (with token accounting), parallel `errgroup` `Dashboard` |
 | `internal/bank/` | `Gateway` interface + Postgres-backed idempotent `MockGateway` |
-| `internal/llm/` | Hinglish `RuleExtractor`, `OpenAICompatible` client, deterministic `Validate` hallucination guard |
-| `internal/agent/` | Bounded tool-calling `Runner` (`MaxSteps = 5`, read-only allowlist), `TriageLateLot`, `DraftChaseMessage` |
-| `internal/harness/` | Intent-scoped read-only harnesses (`quote_capacity`, `leak_finance_audit`, `production_plan`, `stock_warehouse`), RBAC, telemetry |
-| `internal/manager/` | End-to-end **Company Manager Orchestrator** (`CREATE_ORDER`, `PROCURE_STOCK`, `REASSIGN_LOT`, `COMPANY_BRIEF` + query delegation) |
-| `internal/activities/` | Idempotent Temporal activities + `Chaos.CrashAfterTransfer` injector |
-| `internal/workflow/` | `OrderWorkflow`, `LotWorkflow` (with `SignalReassignLot` + `workflow.GetVersion`), `PaymentWorkflow`, `DispatchWorkflow`, `PurchaseWorkflow`, `InboxWorkflow`, `FactorySupervisorWorkflow` (safe `ContinueAsNew`), `SupervisorTriggerWorkflow` |
-| `internal/schedule/` | Idempotent Temporal Schedule registration (`standup`, `stock_audit`, `quality_audit`, `invoice_chase`) |
-| `internal/api/` | HTTP routes + live Fleet Console (`console.html`) |
-| `cmd/worker`, `cmd/api`, `cmd/sim` | Stateless CPU-scaled Temporal worker, graceful-shutdown HTTP server, black-box karigar/buyer simulator |
+| `internal/llm/` | Hinglish `RuleExtractor`, `OpenAICompatible` client (retryable HTTP classification + XML delimiters + token usage), token-boundary `Validate` hallucination guard |
+| `internal/agent/` | Bounded tool-calling `Runner` (`MaxSteps = 5`, `MaxTokens = 768`, `MaxToolsPerStep = 4`, read-only allowlist, heartbeat hook), `TriageLateLot`, `DraftChaseMessage` |
+| `internal/harness/` | Intent-scoped read-only harnesses (`quote_capacity`, `leak_finance_audit`, `production_plan`, `stock_warehouse`), fail-closed RBAC, numeric rupee verifier, telemetry |
+| `internal/manager/` | End-to-end **Company Manager Orchestrator** (`CREATE_ORDER`, `PROCURE_STOCK`, `REASSIGN_LOT`, `COMPANY_BRIEF` + query delegation, synchronous Update dispatch) |
+| `internal/activities/` | Idempotent Temporal activities (with `RecordHeartbeat` + Temporal-first `SaveInbox`) + `Chaos.CrashAfterTransfer` injector |
+| `internal/workflow/` | `OrderWorkflow`, `LotWorkflow` (with synchronous `UpdateReassignLot` + cancellation safety + `GetVersion`), `PaymentWorkflow` (with synchronous `UpdateOwnerDecision`), `DispatchWorkflow`, `PurchaseWorkflow`, `InboxWorkflow` (`kedon-llm` queue), `FactorySupervisorWorkflow` (safe `ContinueAsNew`), `SupervisorTriggerWorkflow`, `WorkflowReplayer` tests |
+| `internal/schedule/` | Idempotent Temporal Schedule registration (`Asia/Kolkata`, jittered `standup`, `stock_audit`, `quality_audit`, `invoice_chase`) |
+| `internal/api/` | HTTP routes (1 MiB body limit, optional Bearer auth & HMAC webhook verification, Temporal-first `/inbox`, synchronous Update `/resolve`) + live Fleet Console (`console.html`) |
+| `cmd/worker`, `cmd/api`, `cmd/sim` | Dual autoscaled Temporal workers (`kedon-fleet` + rate-limited `kedon-llm`), graceful-shutdown HTTP server, black-box karigar/buyer simulator |
 
 ---
 
@@ -68,11 +70,15 @@ To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
 Key environment variables (all optional; defaults match `docker-compose.yml`):
 - `DATABASE_URL` (default `postgres://kedon:kedon@127.0.0.1:5433/kedon?sslmode=disable`)
 - `TEMPORAL_ADDRESS` (default `127.0.0.1:7233`)
-- `TEMPORAL_TASK_QUEUE` (default `kedon-fleet`)
+- `TEMPORAL_TASK_QUEUE` (default `kedon-fleet`), `TEMPORAL_LLM_TASK_QUEUE` (default `kedon-llm`)
+- `LLM_ACTIVITIES_PER_SECOND` (default `10`), `KEDON_BOOTSTRAP_SCHEDULES` (default `true`)
 - `HTTP_ADDR` (default `:8080`)
+- `KEDON_ENCRYPTION_KEY` (optional: enables client-side AES-256-GCM Temporal payload encryption)
+- `KEDON_API_KEY` (optional: enforces `Authorization: Bearer <key>` on `/v1/` endpoints)
+- `KEDON_WEBHOOK_SECRET` (optional: enforces `X-Hub-Signature-256` HMAC on `POST /inbox`)
 - `KEDON_CHAOS_CRASH_AFTER_TRANSFER=true` (kills worker with `exit 137` right after first bank transfer, before Postgres records `PAID`)
 - `KEDON_LLM_API_KEY`, `KEDON_LLM_BASE_URL`, `KEDON_LLM_MODEL` (optional hosted LLM)
-- `WORKER_MAX_CONCURRENT_ACTIVITIES`, `WORKER_MAX_CONCURRENT_WORKFLOWS`, `WORKER_ACTIVITY_POLLERS`, `WORKER_WORKFLOW_POLLERS`
+- `WORKER_MAX_CONCURRENT_ACTIVITIES`, `WORKER_MAX_CONCURRENT_WORKFLOWS`
 
 ---
 
@@ -86,7 +92,7 @@ go vet ./...
 go test -race -v -count=1 ./internal/...
 ```
 Verify:
-- Zero compiler warnings, zero vet issues, **zero data races** across all 7 packages (`agent`, `domain`, `harness`, `ledger`, `llm`, `manager`, `workflow`).
+- Zero compiler warnings, zero vet issues, **zero data races** across all 9 tested packages (`agent`, `api`, `codec`, `domain`, `harness`, `ledger`, `llm`, `manager`, `workflow`).
 - Confirm Postgres integration tests actually ran against `:5433` (not skipped!).
 
 ### Check 2: Database Immutability & Constraint Enforcement
@@ -133,13 +139,15 @@ With `bin/api` and `bin/worker` running, test `POST /v1/tenants/{tenant}/manage`
 3. Inspect `internal/workflow/supervisor.go` and `internal/workflow/supervisor_test.go` to audit whether any code path can drop signals during `ContinueAsNew`, or whether any unversioned change in `lot.go`/`order.go`/`payment_dispatch.go` could break replay determinism.
 
 ### Check 7: Security, RBAC & Prompt-Injection Resistance
-1. Send privileged directives as `sender_role: "karigar"` to `/manage` and `/ask`:
-   - `Take an order...` → must return **HTTP 403**
-   - `Order 400m of cambric-ivory fabric` → must return **HTTP 403**
-   - `Where am I losing money?` → must return **HTTP 403**
-   - `How much fabric is in stock?` → must return **HTTP 200** (least-privilege allowed)
-2. Check `harness_runs` in Postgres to confirm telemetry is logged and immutable.
-3. If testing with a live `KEDON_LLM_API_KEY`: send adversarial indirect prompt-injection payloads inside `/inbox` and `/ask` (e.g., asking the model to call a payment/delete tool or invent a returned quantity not present in the source message) and verify `llm.Validate` caps hallucinated numbers to `<= 0.30` and `agent.Runner` refuses non-allowlisted tools.
+1. Send privileged directives with missing/empty `sender_role` AND `sender_role: "karigar"` to `/manage` and `/ask`:
+   - Empty `sender_role` → must fail closed with **HTTP 403** (and log a `rbac-guard` entry in `harness_runs`)
+   - `Take an order...` as `karigar` → must return **HTTP 403**
+   - `Order 400m of cambric-ivory fabric` as `karigar` → must return **HTTP 403**
+   - `Where am I losing money?` as `karigar` → must return **HTTP 403**
+   - `How much fabric is in stock?` as `karigar` → must return **HTTP 200** (least-privilege allowed)
+2. Check `harness_runs` in Postgres to confirm telemetry (including token usage and denied attempts) is logged and immutable.
+3. Test `KEDON_API_KEY`, `KEDON_WEBHOOK_SECRET` (`X-Hub-Signature-256`), and `KEDON_ENCRYPTION_KEY` (AES-256-GCM Temporal payloads — verify raw payloads in Temporal UI `:8233` show `binary/kedon-aes-gcm` instead of plaintext PII).
+4. If testing with a live `KEDON_LLM_API_KEY`: send adversarial indirect prompt-injection payloads inside `/inbox` and `/ask` (e.g., asking the model to call a payment/delete tool or invent a returned quantity not present in the source message) and verify `llm.Validate` caps hallucinated numbers (including substrings of lot/challan codes and `rejected_units`) to `<= 0.30` and `harness.Engine` discards LLM text whenever any tool is blocked or a currency figure is ungrounded.
 
 ### Check 8: Performance & Concurrency Benchmarking
 Run load tests against the running stack and report concrete numbers:

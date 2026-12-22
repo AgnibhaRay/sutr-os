@@ -24,15 +24,16 @@ type spec struct {
 }
 
 var defaultSpecs = []spec{
-	{kind: "standup", prodCron: "30 3 * * *", demoEach: 45 * time.Second},        // 09:00 IST daily
-	{kind: "stock_audit", prodCron: "30 4 * * *", demoEach: 60 * time.Second},    // 10:00 IST daily
-	{kind: "quality_audit", prodCron: "30 3 * * 1", demoEach: 90 * time.Second},  // 09:00 IST Mondays
-	{kind: "invoice_chase", prodCron: "30 12 * * *", demoEach: 75 * time.Second}, // 18:00 IST daily
+	{kind: "standup", prodCron: "0 9 * * *", demoEach: 45 * time.Second},        // 09:00 IST daily
+	{kind: "stock_audit", prodCron: "0 10 * * *", demoEach: 60 * time.Second},   // 10:00 IST daily
+	{kind: "quality_audit", prodCron: "0 9 * * 1", demoEach: 90 * time.Second},  // 09:00 IST Mondays
+	{kind: "invoice_chase", prodCron: "0 18 * * *", demoEach: 75 * time.Second}, // 18:00 IST daily
 }
 
 // EnsureFactoryAutonomousLoops idempotently starts the permanent
 // FactorySupervisorWorkflow and registers all 4 proactive Temporal Schedules
-// for a tenant. Safe to call on every worker startup across 500 factories.
+// for a tenant using full tenantID (zero prefix collisions) plus schedule
+// jitter (prevents 500-factory 09:00 IST thundering herds).
 func EnsureFactoryAutonomousLoops(ctx context.Context, c client.Client, taskQueue, tenantID string, demoMode bool) error {
 	// 1. Ensure permanent Entity Workflow is running.
 	_, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
@@ -45,22 +46,26 @@ func EnsureFactoryAutonomousLoops(ctx context.Context, c client.Client, taskQueu
 		return fmt.Errorf("start supervisor %s: %w", tenantID, err)
 	}
 
-	// 2. Ensure all 4 proactive Temporal Schedules exist with Overlap=SKIP.
+	// 2. Ensure all 4 proactive Temporal Schedules exist with Overlap=SKIP + Jitter.
 	sc := c.ScheduleClient()
 	for _, s := range defaultSpecs {
-		id := fmt.Sprintf("kedon-%s-%s", s.kind, tenantID[:8])
-		schedSpec := client.ScheduleSpec{}
+		id := fmt.Sprintf("kedon-%s-%s", s.kind, tenantID)
+		schedSpec := client.ScheduleSpec{
+			TimeZoneName: "Asia/Kolkata",
+		}
 		if demoMode {
 			schedSpec.Intervals = []client.ScheduleIntervalSpec{{Every: s.demoEach}}
+			schedSpec.Jitter = 5 * time.Second
 		} else {
 			schedSpec.CronExpressions = []string{s.prodCron}
+			schedSpec.Jitter = 15 * time.Minute
 		}
 		_, err := sc.Create(ctx, client.ScheduleOptions{
 			ID:      id,
 			Spec:    schedSpec,
 			Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
 			Action: &client.ScheduleWorkflowAction{
-				ID:        fmt.Sprintf("trigger-%s-%s", s.kind, tenantID[:8]),
+				ID:        fmt.Sprintf("trigger-%s-%s", s.kind, tenantID),
 				Workflow:  workflow.SupervisorTriggerWorkflow,
 				Args:      []any{workflow.TriggerInput{TenantID: tenantID, Kind: s.kind}},
 				TaskQueue: taskQueue,

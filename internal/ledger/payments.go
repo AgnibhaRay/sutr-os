@@ -70,10 +70,10 @@ func (s *Store) ReservePayment(ctx context.Context, in PaymentIntent) (Payment, 
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return p, "", err
 	}
-	// Conflict: someone already reserved this lot+stage. Same key = our own retry.
+	// Conflict: an active/settled payment already exists for this lot+stage.
 	err = s.Pool.QueryRow(ctx, `
 		SELECT id, status, amount_paise, challan_no, idempotency_key, COALESCE(bank_ref,'')
-		FROM payments WHERE tenant_id = $1 AND lot_id = $2 AND stage = $3`,
+		FROM payments WHERE tenant_id = $1 AND lot_id = $2 AND stage = $3 AND status <> 'REJECTED'`,
 		in.TenantID, in.LotID, in.Stage).
 		Scan(&p.ID, &p.Status, &p.AmountPaise, &p.ChallanNo, &p.IdempotencyKey, &p.BankRef)
 	if err != nil {

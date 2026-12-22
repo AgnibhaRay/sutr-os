@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -44,7 +45,7 @@ type LotState struct {
 // LotWorkflow is the Work-order agent: issue the lot, wait (durably) for it to
 // come back, chase the karigar when late, reconcile every meter, then pay.
 func LotWorkflow(ctx workflow.Context, in LotInput) (LotResult, error) {
-	ctx = withActivityDefaults(ctx)
+	ctx = withTenantPriority(withActivityDefaults(ctx), in.TenantID, 3)
 	p, s, l := in.Policy, in.Stage, in.Lot
 	st := &LotState{Status: domain.LotIssued, Issued: l.Units}
 	if err := workflow.SetQueryHandler(ctx, QueryState, func() (*LotState, error) { return st, nil }); err != nil {
@@ -58,6 +59,28 @@ func LotWorkflow(ctx workflow.Context, in LotInput) (LotResult, error) {
 
 	returns := workflow.GetSignalChannel(ctx, SignalLotReturn)
 	reassignCh := workflow.GetSignalChannel(ctx, SignalReassignLot)
+	reassignUpdateCh := workflow.NewBufferedChannel(ctx, 2)
+	lotClosed := false
+	// Synchronous validated Update for live karigar reassignment (rejects closed lots before writing history).
+	_ = workflow.SetUpdateHandlerWithOptions(
+		ctx,
+		UpdateReassignLot,
+		func(uctx workflow.Context, req domain.ReassignLotRequest) (string, error) {
+			reassignUpdateCh.SendAsync(req)
+			return req.ToKarigarName, nil
+		},
+		workflow.UpdateHandlerOptions{
+			Validator: func(req domain.ReassignLotRequest) error {
+				if lotClosed {
+					return errors.New("lot already closed; cannot reassign")
+				}
+				if req.ToKarigarID == "" || req.ToKarigarName == "" {
+					return errors.New("target karigar id and name required")
+				}
+				return nil
+			},
+		},
+	)
 	seen := map[string]bool{}
 	deadline := l.SLADueAt
 	chasesThisRound, totalChases, lateRound := 0, 0, 0
@@ -80,6 +103,11 @@ wait:
 			c.Receive(ctx, &r)
 			ret = &r
 		})
+		sel.AddReceive(reassignUpdateCh, func(c workflow.ReceiveChannel, _ bool) {
+			var req domain.ReassignLotRequest
+			c.Receive(ctx, &req)
+			reassign = &req
+		})
 		sel.AddReceive(reassignCh, func(c workflow.ReceiveChannel, _ bool) {
 			var req domain.ReassignLotRequest
 			c.Receive(ctx, &req)
@@ -88,6 +116,10 @@ wait:
 		sel.AddFuture(workflow.NewTimer(timerCtx, d), func(f workflow.Future) { fired = f.Get(ctx, nil) == nil })
 		sel.Select(ctx)
 		cancel()
+		// Critical: exit immediately on workflow/parent cancellation instead of spinning.
+		if ctx.Err() != nil {
+			return LotResult{}, ctx.Err()
+		}
 
 		switch {
 		case reassign != nil:
@@ -211,7 +243,7 @@ wait:
 			var triageCtx any
 			if workflow.GetVersion(ctx, "lot-exception-triage", workflow.DefaultVersion, 1) >= 1 {
 				var prop agent.TriageProposal
-				if err := workflow.ExecuteActivity(ctx, acts.TriageLateLot, activities.TriageInput{
+				if err := workflow.ExecuteActivity(withLLMOptions(ctx, in.TenantID), acts.TriageLateLot, activities.TriageInput{
 					LotContext: in.LotContext, Returned: st.Returned, Rejected: st.Rejected, Chases: totalChases,
 				}).Get(ctx, &prop); err == nil && prop.Reason != "" {
 					question = fmt.Sprintf("%s [Triage Agent recommends %q: %s]", question, prop.Action, prop.Reason)
@@ -250,6 +282,7 @@ wait:
 	}).Get(ctx, nil); err != nil {
 		return LotResult{}, err
 	}
+	lotClosed = true
 	st.Status = status
 	res := LotResult{LotCode: l.LotCode, Karigar: l.KarigarName, Status: status, PiecesOut: piecesOut, Recon: recon, Chases: totalChases}
 

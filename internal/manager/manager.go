@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
@@ -87,6 +88,20 @@ func (d *TemporalDispatcher) StartPurchase(ctx context.Context, workflowID strin
 }
 
 func (d *TemporalDispatcher) SignalReassignLot(ctx context.Context, workflowID string, req domain.ReassignLotRequest) error {
+	uh, err := d.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+		WorkflowID:   workflowID,
+		UpdateName:   workflow.UpdateReassignLot,
+		Args:         []any{req},
+		WaitForStage: client.WorkflowUpdateStageCompleted,
+	})
+	if err == nil {
+		var assigned string
+		if uerr := uh.Get(ctx, &assigned); uerr == nil {
+			return nil
+		} else if strings.Contains(uerr.Error(), "already closed") {
+			return uerr
+		}
+	}
 	return d.Client.SignalWorkflow(ctx, workflowID, "", workflow.SignalReassignLot, req)
 }
 
@@ -156,19 +171,23 @@ func New(store *ledger.Store, h *harness.Engine, d Dispatcher, runner *agent.Run
 
 // ClassifyDirective distinguishes actionable company-management directives
 // from read-only Q&A queries (which route to intent-scoped read-only harnesses).
+// Questions ("can we...", "should we...", trailing "?") NEVER mutate state.
 func ClassifyDirective(prompt string) string {
 	low := strings.ToLower(strings.TrimSpace(prompt))
+	if strings.HasSuffix(low, "?") ||
+		containsAny(low, "can we ", "should we ", "would we ", "could we ", "what if ", "how much ", "where am i ") {
+		return DirectiveQuery
+	}
 	switch {
 	case containsAny(low, "reassign lot", "move lot", "shift lot", "transfer lot"):
 		return DirectiveReassignLot
+	case containsAny(low, "take an order", "create order", "place order", "new order for", "book order", "start order"):
+		return DirectiveCreateOrder
 	case containsAny(low, "restock", "procure", "purchase order", "fix low stock", "order fabric", "buy fabric") ||
-		(strings.Contains(low, "order") && containsAny(low, "cambric", "cotton", "fabric", "meters", " m ")):
+		(strings.Contains(low, "order") && containsAny(low, "cambric", "cotton", "fabric", "meters", " m ") && !containsAny(low, "kurt", "shirt", "dress", "pcs", "pieces")):
 		return DirectiveProcureStock
 	case containsAny(low, "company brief", "health check", "manage factory", "fix bottlenecks", "coordinate teams", "full status", "company manager", "run company"):
 		return DirectiveCompanyBrief
-	case containsAny(low, "take an order", "create order", "place order", "new order for", "book order", "start order") &&
-		!strings.Contains(low, "can we take"):
-		return DirectiveCreateOrder
 	default:
 		return DirectiveQuery
 	}
@@ -181,10 +200,8 @@ func (m *Manager) Direct(ctx context.Context, req DirectiveRequest) (DirectiveRe
 	if strings.TrimSpace(req.Prompt) == "" {
 		return DirectiveResponse{}, errors.New("prompt is required")
 	}
+	// Fail-closed Layer 0 RBAC: missing sender_role is NEVER elevated to owner.
 	role := strings.ToLower(strings.TrimSpace(req.SenderRole))
-	if role == "" {
-		role = "owner"
-	}
 
 	kind := ClassifyDirective(req.Prompt)
 	if kind == DirectiveQuery {
@@ -201,6 +218,14 @@ func (m *Manager) Direct(ctx context.Context, req DirectiveRequest) (DirectiveRe
 
 	// Layer 0 RBAC: only owner or manager can issue state-changing company directives.
 	if !slices.Contains([]string{"owner", "manager"}, role) {
+		if m.Store != nil {
+			_ = m.Store.RecordHarnessRun(ctx, ledger.HarnessRun{
+				TenantID: req.TenantID, HarnessName: "company_manager", Intent: kind,
+				SenderRole: role, Prompt: req.Prompt, Answer: "RBAC_DENIED",
+				BlockedTools: []string{"rbac_denied"}, LatencyMs: int(time.Since(start).Milliseconds()),
+				Source: "rbac-guard", Verified: false,
+			})
+		}
 		return DirectiveResponse{}, fmt.Errorf("%w: role %q cannot execute %s directive", harness.ErrForbidden, role, kind)
 	}
 
@@ -310,13 +335,15 @@ func (m *Manager) handleCreateOrder(ctx context.Context, tenantID, threadID, pro
 	// If fabric is short for this order, proactively coordinate Purchase Agent too!
 	if m.Store != nil && availMeters < neededMeters && m.Dispatcher != nil {
 		short := math.Ceil(neededMeters-availMeters) + 200
-		poKey := fmt.Sprintf("po-%s-%s-%d", orderCode, sku, time.Now().Unix())
+		poKey := fmt.Sprintf("po-%s-%s-%s", orderCode, sku, uuid.NewString()[:8])
 		handoffs = append(handoffs, m.handoff(ctx, tenantID, threadID, domain.AgentFabric, domain.AgentPurchase, "low_stock",
 			fmt.Sprintf("Order %s needs %.0f m of %s (only %.0f m available). Launching PO for %.0f m.", orderCode, neededMeters, sku, availMeters, short)))
-		_ = m.Dispatcher.StartPurchase(ctx, "po:"+tenantID+":"+poKey, workflow.PurchaseInput{
+		if err := m.Dispatcher.StartPurchase(ctx, "po:"+tenantID+":"+poKey, workflow.PurchaseInput{
 			TenantID: tenantID, SKU: sku, SupplierName: "Surat Textile Mills", Meters: short,
 			TriggeredBy: domain.AgentSupervisor, ThreadID: threadID, IdempotencyKey: poKey, Policy: policy,
-		})
+		}); err != nil {
+			return DirectiveResponse{}, fmt.Errorf("auto-start purchase workflow: %w", err)
+		}
 		actions = append(actions, fmt.Sprintf("start_purchase:%.0fm:%s", short, sku))
 	} else {
 		handoffs = append(handoffs, m.handoff(ctx, tenantID, threadID, domain.AgentFabric, domain.AgentOrder, "fabric_ready",
@@ -342,7 +369,7 @@ func (m *Manager) handleProcureStock(ctx context.Context, tenantID, threadID, pr
 	sku, meters := parseProcurePrompt(prompt)
 	policy := m.policyFor(ctx, tenantID)
 	costPaise := int64(math.Round(meters * float64(policy.FabricCostPaisePerMeter)))
-	poKey := fmt.Sprintf("mgr-po-%s-%d", sku, time.Now().Unix())
+	poKey := fmt.Sprintf("mgr-po-%s-%s", sku, uuid.NewString()[:8])
 	wfID := "po:" + tenantID + ":" + poKey
 
 	var handoffs []HandoffStep
@@ -400,9 +427,18 @@ func (m *Manager) handleReassignLot(ctx context.Context, tenantID, threadID, pro
 	if err != nil {
 		return DirectiveResponse{}, fmt.Errorf("lot %s not found: %w", lotCode, err)
 	}
-	target, err := m.Store.FindKarigarByName(ctx, tenantID, targetName)
+	if lot.Status != domain.LotIssued && lot.Status != domain.LotLate {
+		return DirectiveResponse{}, fmt.Errorf("lot %s is already %s and cannot be reassigned", lot.LotCode, lot.Status)
+	}
+	target, targetRole, err := m.Store.FindKarigarByName(ctx, tenantID, targetName)
 	if err != nil {
 		return DirectiveResponse{}, fmt.Errorf("karigar %q not found: %w", targetName, err)
+	}
+	policy := m.policyFor(ctx, tenantID)
+	for _, st := range policy.Stages {
+		if st.Name == lot.Stage && st.Role != "" && targetRole != st.Role {
+			return DirectiveResponse{}, fmt.Errorf("cannot reassign %s lot %s to %s (role %q, requires %q)", lot.Stage, lot.LotCode, target.Name, targetRole, st.Role)
+		}
 	}
 
 	var handoffs []HandoffStep
@@ -416,7 +452,7 @@ func (m *Manager) handleReassignLot(ctx context.Context, tenantID, threadID, pro
 
 	if m.Dispatcher != nil {
 		req := domain.ReassignLotRequest{
-			IdempotencyKey: fmt.Sprintf("mgr-reassign-%s-%d", lot.LotCode, time.Now().Unix()),
+			IdempotencyKey: fmt.Sprintf("mgr-reassign-%s-%s", lot.LotCode, uuid.NewString()[:8]),
 			ToKarigarID:    target.ID,
 			ToKarigarName:  target.Name,
 			ToKarigarPhone: target.Phone,
@@ -496,14 +532,16 @@ func (m *Manager) handleCompanyBrief(ctx context.Context, tenantID, threadID str
 	// Proactive autonomous remediation: if any SKU is below reorder point, spawn PurchaseWorkflow!
 	for _, s := range stock {
 		if s.LowStock {
-			poKey := fmt.Sprintf("brief-po-%s-%d", s.SKU, time.Now().Unix())
+			poKey := fmt.Sprintf("brief-po-%s-%s", s.SKU, uuid.NewString()[:8])
 			handoffs = append(handoffs, m.handoff(ctx, tenantID, threadID, domain.AgentSupervisor, domain.AgentPurchase, "auto_replenish",
 				fmt.Sprintf("SKU %s is low (%.0f m <= %.0f m). Auto-triggering PurchaseWorkflow for 400 m.", s.SKU, s.Available, s.ReorderPoint)))
 			if m.Dispatcher != nil {
-				_ = m.Dispatcher.StartPurchase(ctx, "po:"+tenantID+":"+poKey, workflow.PurchaseInput{
+				if err := m.Dispatcher.StartPurchase(ctx, "po:"+tenantID+":"+poKey, workflow.PurchaseInput{
 					TenantID: tenantID, SKU: s.SKU, SupplierName: "Surat Textile Mills", Meters: 400,
 					TriggeredBy: domain.AgentSupervisor, ThreadID: threadID, IdempotencyKey: poKey, Policy: policy,
-				})
+				}); err != nil {
+					return DirectiveResponse{}, fmt.Errorf("auto-purchase %s: %w", s.SKU, err)
+				}
 				actions = append(actions, "auto_purchase:"+s.SKU)
 			}
 			highlights = append(highlights, fmt.Sprintf("Auto-restock triggered: %s (400 m)", s.SKU))
@@ -511,9 +549,11 @@ func (m *Manager) handleCompanyBrief(ctx context.Context, tenantID, threadID str
 	}
 
 	if m.Dispatcher != nil {
-		_ = m.Dispatcher.TriggerSupervisor(ctx, tenantID, workflow.SupervisorEvent{
+		if err := m.Dispatcher.TriggerSupervisor(ctx, tenantID, workflow.SupervisorEvent{
 			Kind: "standup", Key: "mgr-brief:" + threadID,
-		})
+		}); err != nil {
+			return DirectiveResponse{}, fmt.Errorf("trigger supervisor standup: %w", err)
+		}
 		actions = append(actions, "trigger_supervisor:standup")
 	}
 
@@ -564,7 +604,7 @@ var (
 	reOrderRs   = regexp.MustCompile(`(?i)(?:₹|rs\.?|at\s*₹?|@\s*₹?)\s*([\d,]+(?:\.\d{1,2})?)`)
 	reOrderDays = regexp.MustCompile(`(?i)\b(?:in|within|due in)\s+(\d+)\s*days?\b`)
 	reProcMtr   = regexp.MustCompile(`(?i)\b([\d,]+(?:\.\d+)?)\s*(?:m|mtr|meters?|metres?)\b`)
-	reLotCode   = regexp.MustCompile(`(?i)\b(M\d{4})\b`)
+	reLotCode   = regexp.MustCompile(`(?i)\b(M\d{4,})\b`)
 	reToKarigar = regexp.MustCompile(`(?i)\bto\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)`)
 )
 

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/AryaMajumder38/kedon-agent/internal/bank"
 	"github.com/AryaMajumder38/kedon-agent/internal/domain"
 	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
@@ -333,5 +335,115 @@ func TestSharedContextAndAgentBusAndPurchaseOrders(t *testing.T) {
 	})
 	if err != nil || po1.ID != po2.ID || po1.POCode != po2.POCode {
 		t.Fatalf("CreatePurchaseOrder not idempotent: %+v vs %+v (%v)", po1, po2, err)
+	}
+}
+
+func TestReleaseStock_RefusesReleaseAfterConsume(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	sku := fmt.Sprintf("consume-guard-%d", time.Now().UnixNano())
+	if _, err := s.Pool.Exec(ctx, `INSERT INTO fabric_stock (tenant_id, sku, name, available_meters, reorder_point_meters)
+		VALUES ($1, $2, 'Consume Guard Roll', 500.00, 100.00)`, demoTenant, sku); err != nil {
+		t.Fatal(err)
+	}
+	o, err := s.CreateOrder(ctx, ledger.NewOrder{
+		TenantID: demoTenant, BuyerName: "Consume Guard Buyer", ItemName: "kurtas",
+		FabricSKU: sku, Quantity: 100, UnitPricePaise: 45000, DueDate: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resKey := "reserve:" + o.ID
+	res, err := s.ReserveStock(ctx, ledger.StockIntent{
+		TenantID: demoTenant, OrderID: o.ID, OrderCode: o.Code, SKU: sku, Meters: 200, IdempotencyKey: resKey,
+	})
+	if err != nil || !res.Reserved {
+		t.Fatalf("reserve failed: %+v %v", res, err)
+	}
+	if err := s.ConsumeStock(ctx, ledger.StockIntent{
+		TenantID: demoTenant, OrderID: o.ID, OrderCode: o.Code, SKU: sku, Meters: 200, IdempotencyKey: "consume:" + o.ID,
+	}); err != nil {
+		t.Fatalf("consume failed: %v", err)
+	}
+	// Late Saga release AFTER fabric entered production must be refused (no phantom stock!).
+	released, err := s.ReleaseStock(ctx, ledger.StockIntent{
+		TenantID: demoTenant, OrderID: o.ID, OrderCode: o.Code, SKU: sku, Meters: 200, IdempotencyKey: "release:" + o.ID,
+	}, resKey)
+	if err != nil || released {
+		t.Fatalf("ReleaseStock after ConsumeStock must be refused, got released=%v err=%v", released, err)
+	}
+	var avail, resv float64
+	if err := s.Pool.QueryRow(ctx, `SELECT available_meters::float8, reserved_meters::float8 FROM fabric_stock WHERE tenant_id = $1 AND sku = $2`,
+		demoTenant, sku).Scan(&avail, &resv); err != nil {
+		t.Fatal(err)
+	}
+	if avail != 300 || resv != 0 {
+		t.Fatalf("phantom stock created! want available=300 reserved=0, got %.2f/%.2f", avail, resv)
+	}
+}
+
+func TestPayments_RejectedBillDoesNotBlockLegitimatePayout(t *testing.T) {
+	s := openStore(t)
+	o, lot := fixtureLot(t, s)
+	ctx := context.Background()
+
+	// Unsolicited fraudulent bill arrives BEFORE lot closes, and owner rejects it.
+	fraudPay, out, err := s.ReservePayment(ctx, ledger.PaymentIntent{
+		TenantID: demoTenant, OrderID: o.ID, LotID: lot.LotID, KarigarID: lot.KarigarID,
+		Stage: "stitching", AmountPaise: 99_000_00, NeedsApproval: true, IdempotencyKey: "fraud:" + lot.LotID,
+	})
+	if err != nil || out != ledger.ReserveCreated {
+		t.Fatalf("fraud reserve: %v %v", out, err)
+	}
+	if err := s.SetPaymentStatus(ctx, demoTenant, fraudPay.ID, ledger.PayRejected,
+		ledger.Event{TenantID: demoTenant, OrderID: o.ID, Agent: "finance", Kind: "rejected", Message: "rejected fraud", DedupeKey: "rej:" + fraudPay.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legitimate payout on lot close must NOT be blocked by the rejected bill!
+	realPay, out, err := s.ReservePayment(ctx, ledger.PaymentIntent{
+		TenantID: demoTenant, OrderID: o.ID, LotID: lot.LotID, KarigarID: lot.KarigarID,
+		Stage: "stitching", AmountPaise: 7_000_00, NeedsApproval: false, IdempotencyKey: "real:" + lot.LotID,
+	})
+	if err != nil || out != ledger.ReserveCreated || realPay.ID == fraudPay.ID {
+		t.Fatalf("legitimate payout after REJECTED bill must succeed: out=%v id=%s err=%v", out, realPay.ID, err)
+	}
+}
+
+func TestCreateOrder_IdempotencyKeyDeduplicates(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	key := fmt.Sprintf("order-idem-%d", time.Now().UnixNano())
+	in := ledger.NewOrder{
+		TenantID: demoTenant, BuyerName: "Idem Buyer", ItemName: "kurtas",
+		Quantity: 50, UnitPricePaise: 45000, DueDate: time.Now().Add(time.Hour), IdempotencyKey: key,
+	}
+	o1, err := s.CreateOrder(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o2, err := s.CreateOrder(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o1.ID != o2.ID || o1.Code != o2.Code {
+		t.Fatalf("CreateOrder not idempotent: %+v vs %+v", o1, o2)
+	}
+}
+
+func TestInTenantTx_SetsTransactionLocalConfig(t *testing.T) {
+	s := openStore(t)
+	ctx := context.Background()
+	var inside string
+	err := s.InTenantTx(ctx, demoTenant, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT current_setting('app.tenant_id', true)`).Scan(&inside)
+	})
+	if err != nil || inside != demoTenant {
+		t.Fatalf("InTenantTx setting = %q (%v), want %q", inside, err, demoTenant)
+	}
+	var outside string
+	_ = s.Pool.QueryRow(ctx, `SELECT COALESCE(current_setting('app.tenant_id', true), '')`).Scan(&outside)
+	if outside != "" {
+		t.Fatalf("app.tenant_id leaked outside transaction (unsafe for PgBouncer): %q", outside)
 	}
 }

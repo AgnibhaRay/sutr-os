@@ -1,9 +1,7 @@
 package workflow
 
 import (
-	"time"
-
-	"go.temporal.io/sdk/temporal"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/AryaMajumder38/kedon-agent/internal/activities"
@@ -12,18 +10,13 @@ import (
 )
 
 // InboxWorkflow is the Inbox agent: one durable run per inbound message.
-// Unstructured text → LLM extraction (activity, retried, recorded) → grounded
-// against the ledger → delivered as a typed signal to the agent that owns it.
-// Workflow ID = message ID, so a webhook delivered twice is processed once.
+// Started Temporal-first with WorkflowID = inbox:<tenant>:<external_id>, so a
+// webhook delivered twice is processed once with zero Postgres/Temporal dual-write loss.
 func InboxWorkflow(ctx workflow.Context, in activities.ExtractInput) (activities.Route, error) {
-	ctx = withActivityDefaults(ctx)
-	llmCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 45 * time.Second,
-		RetryPolicy:         &temporal.RetryPolicy{InitialInterval: 2 * time.Second, MaximumAttempts: 4},
-	})
+	ctx = withTenantPriority(withActivityDefaults(ctx), in.TenantID, 3)
 
 	var ex llm.Extraction
-	if err := workflow.ExecuteActivity(llmCtx, acts.ExtractMessage, in).Get(ctx, &ex); err != nil {
+	if err := workflow.ExecuteActivity(withLLMOptions(ctx, in.TenantID), acts.ExtractMessage, in).Get(ctx, &ex); err != nil {
 		return activities.Route{}, err
 	}
 	var r activities.Route
@@ -43,9 +36,14 @@ func InboxWorkflow(ctx workflow.Context, in activities.ExtractInput) (activities
 				"Delivery note arrived but the dispatch agent isn't waiting for one.", "undeliverable:"+in.ExternalID)
 		}
 	case activities.RouteVendorBill:
-		var pr PaymentResult
-		cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{WorkflowID: r.WorkflowID})
-		if err := workflow.ExecuteChildWorkflow(cctx, PaymentWorkflow, PaymentInput{Request: *r.Payment, Policy: *r.Policy}).Get(ctx, &pr); err != nil {
+		// Detach PaymentWorkflow (ABANDON) so InboxWorkflow finishes immediately
+		// rather than staying open for days if the vendor bill needs owner approval.
+		cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+			WorkflowID:        r.WorkflowID,
+			ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
+		})
+		f := workflow.ExecuteChildWorkflow(cctx, PaymentWorkflow, PaymentInput{Request: *r.Payment, Policy: *r.Policy})
+		if err := f.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
 			return r, err
 		}
 	}

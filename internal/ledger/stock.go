@@ -116,11 +116,22 @@ func (s *Store) ReserveStock(ctx context.Context, in StockIntent) (StockReservat
 }
 
 // ReleaseStock is the Saga compensation when an order is cancelled or rejected
-// after reserving fabric. Idempotent: safe to run on retries or even if nothing
-// was reserved.
+// after reserving fabric. Idempotent and consumption-safe: locks the SKU row
+// FIRST, refuses to release if a CONSUME movement already exists (preventing
+// phantom inventory), and no-ops cleanly if nothing was reserved.
 func (s *Store) ReleaseStock(ctx context.Context, in StockIntent, reserveKey string) (bool, error) {
 	released := false
-	err := s.InTx(ctx, func(tx pgx.Tx) error {
+	err := s.InTenantTx(ctx, in.TenantID, func(tx pgx.Tx) error {
+		// Lock SKU row FIRST to serialize against concurrent ConsumeStock / ReserveStock.
+		var name string
+		var avail float64
+		if err := tx.QueryRow(ctx, `SELECT name, available_meters::float8 FROM fabric_stock
+			WHERE tenant_id = $1 AND sku = $2 FOR UPDATE`, in.TenantID, in.SKU).Scan(&name, &avail); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
 		// Already released?
 		var dummy int
 		err := tx.QueryRow(ctx, `SELECT 1 FROM stock_movements WHERE tenant_id = $1 AND idempotency_key = $2`,
@@ -131,7 +142,19 @@ func (s *Store) ReleaseStock(ctx context.Context, in StockIntent, reserveKey str
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		// Only release if a matching RESERVE exists (and was not already consumed).
+		// Refuse to release if fabric was already consumed into production (prevents phantom stock).
+		if in.OrderID != "" {
+			err = tx.QueryRow(ctx, `SELECT 1 FROM stock_movements
+				WHERE tenant_id = $1 AND order_id = $2::uuid AND sku = $3 AND direction = 'CONSUME'`,
+				in.TenantID, in.OrderID, in.SKU).Scan(&dummy)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+		// Only release if a matching RESERVE exists.
 		var reservedMeters float64
 		err = tx.QueryRow(ctx, `SELECT meters::float8 FROM stock_movements
 			WHERE tenant_id = $1 AND idempotency_key = $2 AND direction = 'RESERVE'`,
@@ -140,13 +163,6 @@ func (s *Store) ReleaseStock(ctx context.Context, in StockIntent, reserveKey str
 			return nil // nothing was reserved; no-op compensation
 		}
 		if err != nil {
-			return err
-		}
-
-		var name string
-		var avail float64
-		if err := tx.QueryRow(ctx, `SELECT name, available_meters::float8 FROM fabric_stock
-			WHERE tenant_id = $1 AND sku = $2 FOR UPDATE`, in.TenantID, in.SKU).Scan(&name, &avail); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE fabric_stock
@@ -173,8 +189,14 @@ func (s *Store) ReleaseStock(ctx context.Context, in StockIntent, reserveKey str
 }
 
 // ConsumeStock marks reserved fabric as physically issued to the first stage.
+// Locks the SKU row first so concurrent ReleaseStock sees the CONSUME atomically.
 func (s *Store) ConsumeStock(ctx context.Context, in StockIntent) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+	return s.InTenantTx(ctx, in.TenantID, func(tx pgx.Tx) error {
+		var dummy float64
+		if err := tx.QueryRow(ctx, `SELECT reserved_meters::float8 FROM fabric_stock
+			WHERE tenant_id = $1 AND sku = $2 FOR UPDATE`, in.TenantID, in.SKU).Scan(&dummy); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `INSERT INTO stock_movements (tenant_id, sku, order_id, direction, meters, idempotency_key)
 			VALUES ($1, $2, NULLIF($3,'')::uuid, 'CONSUME', $4, $5)
 			ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`,

@@ -50,19 +50,36 @@ func (m *mockDispatcher) TriggerSupervisor(_ context.Context, _ string, ev workf
 
 func TestClassifyDirective_SeparatesActionsFromReadOnlyQueries(t *testing.T) {
 	cases := map[string]string{
-		"Take an order for Zara India: 150 kurtas at ₹480 in 30 days": DirectiveCreateOrder,
-		"Order 400m of cambric-ivory fabric":                          DirectiveProcureStock,
-		"Restock cotton-printed 300 m":                                DirectiveProcureStock,
-		"Reassign lot M0054 to Nasreen":                               DirectiveReassignLot,
-		"Run full company health check & fix bottlenecks":             DirectiveCompanyBrief,
-		"A buyer wants 2,000 kurtas in 45 days. Can we take it?":      DirectiveQuery,
-		"Where am I losing money?":                                    DirectiveQuery,
-		"कल का प्लान बना दो":                                          DirectiveQuery,
+		"Take an order for Zara India: 150 kurtas at ₹480 in 30 days":      DirectiveCreateOrder,
+		"Take an order for Fabindia: 200 cotton kurtas at ₹500 in 30 days": DirectiveCreateOrder,
+		"Order 400m of cambric-ivory fabric":                               DirectiveProcureStock,
+		"Restock cotton-printed 300 m":                                     DirectiveProcureStock,
+		"Reassign lot M0054 to Nasreen":                                    DirectiveReassignLot,
+		"Run full company health check & fix bottlenecks":                  DirectiveCompanyBrief,
+		"A buyer wants 2,000 kurtas in 45 days. Can we take it?":           DirectiveQuery,
+		"Can we order cotton?":                                             DirectiveQuery,
+		"Should we reassign lot M0051 to Nasreen?":                         DirectiveQuery,
+		"Where am I losing money?":                                         DirectiveQuery,
+		"कल का प्लान बना दो":                                               DirectiveQuery,
 	}
 	for prompt, want := range cases {
 		if got := ClassifyDirective(prompt); got != want {
 			t.Errorf("ClassifyDirective(%q) = %s, want %s", prompt, got, want)
 		}
+	}
+}
+
+func TestManager_FailClosedOnEmptySenderRole(t *testing.T) {
+	disp := &mockDispatcher{}
+	mgr := New(nil, nil, disp, nil)
+	_, err := mgr.Direct(context.Background(), DirectiveRequest{
+		TenantID: "t1", SenderRole: "", Prompt: "Order 400m of cambric-ivory fabric",
+	})
+	if !errors.Is(err, harness.ErrForbidden) {
+		t.Fatalf("empty sender_role must fail closed with ErrForbidden, got %v", err)
+	}
+	if len(disp.purchases) != 0 {
+		t.Fatal("fail-closed manager must not dispatch workflows")
 	}
 }
 

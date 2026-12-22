@@ -48,7 +48,7 @@ type PurchaseState struct {
 // durably for supplier delivery (SignalPOReceived or transit timer), restocks
 // the warehouse ledger idempotently, and broadcasts completion on the agent bus.
 func PurchaseWorkflow(ctx workflow.Context, in PurchaseInput) (PurchaseResult, error) {
-	ctx = withActivityDefaults(ctx)
+	ctx = withTenantPriority(withActivityDefaults(ctx), in.TenantID, 3)
 	if in.Policy.FabricCostPaisePerMeter <= 0 && in.Policy.AutoPayLimitPaise <= 0 && len(in.Policy.Stages) == 0 {
 		in.Policy = domain.DefaultPolicy()
 	}
@@ -239,6 +239,9 @@ func PurchaseWorkflow(ctx workflow.Context, in PurchaseInput) (PurchaseResult, e
 	sel.AddFuture(workflow.NewTimer(timerCtx, in.Policy.Day()), func(workflow.Future) {})
 	sel.Select(ctx)
 	cancelTimer()
+	if ctx.Err() != nil {
+		return PurchaseResult{}, ctx.Err()
+	}
 
 	var availAfter float64
 	if err := workflow.ExecuteActivity(ctx, acts.RestockFabric, activities.StockInput{

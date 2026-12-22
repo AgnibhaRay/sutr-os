@@ -343,6 +343,11 @@ func TestOrder_CancelSignalInterruptsWaitAndMarksCancelled(t *testing.T) {
 		return domain.AssessOrder(a.Order.Policy, a.Order.Quantity, a.Order.UnitPricePaise, a.Now, a.Order.DueDate), nil
 	})
 	env.OnActivity(acts.ReserveStock, mock.Anything, mock.Anything).Return(ledger.StockReservationResult{Reserved: false, AvailableAfter: 50, ShortBy: 270}, nil)
+	var releaseChecked atomic.Bool
+	env.OnActivity(acts.ReleaseStock, mock.Anything, mock.Anything).Return(func(context.Context, activities.StockInput) (bool, error) {
+		releaseChecked.Store(true)
+		return false, nil
+	})
 	env.OnActivity(acts.Escalate, mock.Anything, mock.Anything).Return("esc-stock-cancel", nil)
 	env.OnActivity(acts.SetOrderStatus, mock.Anything, mock.Anything).Return(nil)
 
@@ -355,4 +360,5 @@ func TestOrder_CancelSignalInterruptsWaitAndMarksCancelled(t *testing.T) {
 	var r OrderResult
 	require.NoError(t, env.GetWorkflowResult(&r))
 	require.Equal(t, domain.OrderCancelled, r.Status)
+	require.True(t, releaseChecked.Load(), "cancel Saga must invoke idempotent ReleaseStock whenever ReserveStock was attempted")
 }

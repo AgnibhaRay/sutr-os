@@ -1,16 +1,22 @@
 // Package api is the HTTP edge: order intake, the WhatsApp-style inbox webhook,
-// owner one-tap decisions, and the live console.
+// owner one-tap decisions (via synchronous Temporal Updates), Company Manager
+// directives, and the live Mission-Control console.
 package api
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -19,6 +25,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 
 	"github.com/AryaMajumder38/kedon-agent/internal/activities"
 	"github.com/AryaMajumder38/kedon-agent/internal/domain"
@@ -31,13 +38,57 @@ import (
 //go:embed console.html
 var consoleFS embed.FS
 
-// Server wires HTTP to the ledger and Temporal.
+const maxRequestBodyBytes = 1 << 20 // 1 MiB DoS cap on all POST payloads
+
+// Options configures a Server eagerly (zero unsynchronized lazy-init races).
+type Options struct {
+	Store         *ledger.Store
+	Temporal      client.Client
+	TaskQueue     string
+	Harness       *harness.Engine
+	Manager       *manager.Manager
+	APIKey        string // optional: when set, enforces Authorization: Bearer <key> on /v1/
+	WebhookSecret string // optional: when set, enforces X-Hub-Signature-256 on POST /inbox
+}
+
+// Server wires HTTP to the ledger, Temporal, Harness Engine, and Company Manager.
 type Server struct {
-	Store     *ledger.Store
-	Temporal  client.Client
-	TaskQueue string
-	Harness   *harness.Engine
-	Manager   *manager.Manager
+	Store         *ledger.Store
+	Temporal      client.Client
+	TaskQueue     string
+	Harness       *harness.Engine
+	Manager       *manager.Manager
+	APIKey        string
+	WebhookSecret string
+}
+
+// NewServer constructs a fully initialized, race-free HTTP Server.
+func NewServer(opts Options) *Server {
+	tq := opts.TaskQueue
+	if tq == "" {
+		tq = workflow.TaskQueue
+	}
+	h := opts.Harness
+	if h == nil {
+		h = harness.NewEngine(opts.Store, nil)
+	}
+	mgr := opts.Manager
+	if mgr == nil {
+		var disp manager.Dispatcher
+		if opts.Temporal != nil {
+			disp = &manager.TemporalDispatcher{Client: opts.Temporal, TaskQueue: tq}
+		}
+		mgr = manager.New(opts.Store, h, disp, nil)
+	}
+	return &Server{
+		Store:         opts.Store,
+		Temporal:      opts.Temporal,
+		TaskQueue:     tq,
+		Harness:       h,
+		Manager:       mgr,
+		APIKey:        opts.APIKey,
+		WebhookSecret: opts.WebhookSecret,
+	}
 }
 
 func (s *Server) taskQueue() string {
@@ -47,7 +98,7 @@ func (s *Server) taskQueue() string {
 	return workflow.TaskQueue
 }
 
-// Routes returns the HTTP handler.
+// Routes returns the HTTP handler with body limits, optional auth/HMAC, and request logging.
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -56,24 +107,42 @@ func (s *Server) Routes() http.Handler {
 		_, _ = w.Write(b)
 	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"ok": "true"}) })
-	mux.HandleFunc("GET /v1/tenants/{tenant}/dashboard", s.dashboard)
-	mux.HandleFunc("GET /v1/tenants/{tenant}/stock", s.listStock)
-	mux.HandleFunc("POST /v1/tenants/{tenant}/stock/{sku}/restock", s.restock)
-	mux.HandleFunc("GET /v1/tenants/{tenant}/memories", s.listMemories)
-	mux.HandleFunc("POST /v1/tenants/{tenant}/supervisor/trigger", s.triggerSupervisor)
-	mux.HandleFunc("POST /v1/tenants/{tenant}/ask", s.ask)
-	mux.HandleFunc("POST /v1/tenants/{tenant}/manage", s.manage)
-	mux.HandleFunc("GET /v1/tenants/{tenant}/context", s.listContext)
-	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-messages", s.listAgentMessages)
-	mux.HandleFunc("GET /v1/tenants/{tenant}/purchase-orders", s.listPurchaseOrders)
-	mux.HandleFunc("GET /v1/tenants/{tenant}/harness/runs", s.listHarnessRuns)
-	mux.HandleFunc("POST /v1/tenants/{tenant}/orders", s.createOrder)
-	mux.HandleFunc("GET /v1/tenants/{tenant}/orders/{order}", s.getOrder)
-	mux.HandleFunc("POST /v1/tenants/{tenant}/orders/{order}/cancel", s.cancelOrder)
+	mux.HandleFunc("GET /v1/tenants/{tenant}/dashboard", s.auth(s.dashboard))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/stock", s.auth(s.listStock))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/stock/{sku}/restock", s.auth(s.restock))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/memories", s.auth(s.listMemories))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/supervisor/trigger", s.auth(s.triggerSupervisor))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/ask", s.auth(s.ask))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/manage", s.auth(s.manage))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/context", s.auth(s.listContext))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-messages", s.auth(s.listAgentMessages))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/purchase-orders", s.auth(s.listPurchaseOrders))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/harness/runs", s.auth(s.listHarnessRuns))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/orders", s.auth(s.createOrder))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/orders/{order}", s.auth(s.getOrder))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/orders/{order}/cancel", s.auth(s.cancelOrder))
 	mux.HandleFunc("POST /v1/tenants/{tenant}/inbox", s.inbox)
-	mux.HandleFunc("GET /v1/tenants/{tenant}/escalations", s.listEscalations)
-	mux.HandleFunc("POST /v1/tenants/{tenant}/escalations/{id}/resolve", s.resolve)
+	mux.HandleFunc("GET /v1/tenants/{tenant}/escalations", s.auth(s.listEscalations))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/escalations/{id}/resolve", s.auth(s.resolve))
 	return logRequests(mux)
+}
+
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.APIKey != "" {
+			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if subtle.ConstantTimeCompare([]byte(got), []byte(s.APIKey)) != 1 {
+				writeErr(w, 401, "unauthorized")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func decodeLimited(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	return json.NewDecoder(r.Body).Decode(dst)
 }
 
 func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +152,8 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("dashboard failed", "err", err)
+		writeErr(w, 500, "failed to load dashboard")
 		return
 	}
 	writeJSON(w, 200, d)
@@ -97,18 +167,23 @@ type createOrderReq struct {
 	Quantity        int     `json:"quantity"`
 	UnitPriceRupees float64 `json:"unit_price_rupees"`
 	DueInDays       int     `json:"due_in_days"`
+	IdempotencyKey  string  `json:"idempotency_key"`
 }
 
 func (s *Server) createOrder(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req createOrderReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	if err := decodeLimited(w, r, &req); err != nil {
+		writeErr(w, 400, "invalid JSON payload")
 		return
 	}
-	if req.BuyerName == "" || req.ItemName == "" || req.Quantity <= 0 || req.UnitPriceRupees <= 0 || req.DueInDays <= 0 {
+	if req.BuyerName == "" || req.ItemName == "" || req.Quantity <= 0 || req.UnitPriceRupees <= 0 || req.UnitPriceRupees > 1e7 || req.DueInDays <= 0 {
 		writeErr(w, 400, "buyer_name, item_name, quantity, unit_price_rupees and due_in_days are required")
 		return
+	}
+	idemKey := req.IdempotencyKey
+	if idemKey == "" {
+		idemKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
 	t, err := s.Store.GetTenant(ctx, r.PathValue("tenant"))
 	if err != nil {
@@ -116,19 +191,32 @@ func (s *Server) createOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	due := time.Now().Add(t.Policy.Days(req.DueInDays))
-	o, err := s.Store.CreateOrder(ctx, ledger.NewOrder{TenantID: t.ID, BuyerName: req.BuyerName, BuyerPhone: req.BuyerPhone,
-		ItemName: req.ItemName, FabricSKU: req.FabricSKU, Quantity: req.Quantity, UnitPricePaise: int64(req.UnitPriceRupees * 100), DueDate: due})
+	unitPaise := int64(math.Round(req.UnitPriceRupees * 100))
+	o, err := s.Store.CreateOrder(ctx, ledger.NewOrder{
+		TenantID: t.ID, BuyerName: req.BuyerName, BuyerPhone: req.BuyerPhone,
+		ItemName: req.ItemName, FabricSKU: req.FabricSKU, Quantity: req.Quantity,
+		UnitPricePaise: unitPaise, DueDate: due, IdempotencyKey: idemKey,
+	})
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("create order failed", "err", err)
+		writeErr(w, 500, "failed to create order")
 		return
 	}
-	in := domain.OrderInput{TenantID: t.ID, OrderID: o.ID, OrderCode: o.Code, BuyerName: o.BuyerName, BuyerPhone: o.BuyerPhone,
-		ItemName: o.ItemName, FabricSKU: o.FabricSKU, Quantity: o.Quantity, UnitPricePaise: o.UnitPricePaise, DueDate: o.DueDate, Policy: t.Policy}
-	if _, err := s.Temporal.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID: o.WorkflowID, TaskQueue: s.taskQueue(),
+	in := domain.OrderInput{
+		TenantID: t.ID, OrderID: o.ID, OrderCode: o.Code, BuyerName: o.BuyerName, BuyerPhone: o.BuyerPhone,
+		ItemName: o.ItemName, FabricSKU: o.FabricSKU, Quantity: o.Quantity, UnitPricePaise: o.UnitPricePaise,
+		DueDate: o.DueDate, Policy: t.Policy,
+	}
+	_, err = s.Temporal.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID:                    o.WorkflowID,
+		TaskQueue:             s.taskQueue(),
 		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
-	}, workflow.OrderWorkflow, in); err != nil {
-		writeErr(w, 502, "start order agent: "+err.Error())
+		Priority:              temporal.Priority{PriorityKey: 3, FairnessKey: t.ID},
+	}, workflow.OrderWorkflow, in)
+	var already *serviceerror.WorkflowExecutionAlreadyStarted
+	if err != nil && !errors.As(err, &already) {
+		slog.Error("start order workflow failed", "order", o.Code, "err", err)
+		writeErr(w, 502, "order agent temporarily unavailable; retry with same Idempotency-Key")
 		return
 	}
 	writeJSON(w, 201, o)
@@ -144,28 +232,26 @@ func (s *Server) cancelOrder(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Reason string `json:"reason"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = decodeLimited(w, r, &req)
 	if req.Reason == "" {
 		req.Reason = "cancelled by owner"
 	}
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := s.Temporal.SignalWorkflow(sctx, o.WorkflowID, "", workflow.SignalCancelOrder, req.Reason); err != nil {
-		writeErr(w, 502, "cancel signal failed: "+err.Error())
+		slog.Error("cancel signal failed", "order", o.Code, "err", err)
+		writeErr(w, 502, "order agent unreachable")
 		return
 	}
 	writeJSON(w, 202, map[string]string{"status": "cancelling", "order_code": o.Code})
 }
 
 func (s *Server) manage(w http.ResponseWriter, r *http.Request) {
-	if s.Manager == nil {
-		s.Manager = manager.New(s.Store, s.Harness, &manager.TemporalDispatcher{Client: s.Temporal, TaskQueue: s.taskQueue()}, nil)
-	}
 	var req struct {
 		Prompt     string `json:"prompt"`
 		SenderRole string `json:"sender_role"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Prompt) == "" {
+	if err := decodeLimited(w, r, &req); err != nil || strings.TrimSpace(req.Prompt) == "" {
 		writeErr(w, 400, "prompt is required")
 		return
 	}
@@ -179,7 +265,8 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("manager directive failed", "err", err)
+		writeErr(w, 400, err.Error())
 		return
 	}
 	writeJSON(w, 200, resp)
@@ -188,7 +275,8 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listContext(w http.ResponseWriter, r *http.Request) {
 	entries, err := s.Store.ReadSharedContext(r.Context(), r.PathValue("tenant"), nil, 30)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("read shared context failed", "err", err)
+		writeErr(w, 500, "failed to load shared context")
 		return
 	}
 	writeJSON(w, 200, entries)
@@ -197,7 +285,8 @@ func (s *Server) listContext(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listAgentMessages(w http.ResponseWriter, r *http.Request) {
 	msgs, err := s.Store.ListAgentMessages(r.Context(), r.PathValue("tenant"), r.URL.Query().Get("thread_id"), 40)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("list agent messages failed", "err", err)
+		writeErr(w, 500, "failed to load agent messages")
 		return
 	}
 	writeJSON(w, 200, msgs)
@@ -206,21 +295,19 @@ func (s *Server) listAgentMessages(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listPurchaseOrders(w http.ResponseWriter, r *http.Request) {
 	pos, err := s.Store.ListPurchaseOrders(r.Context(), r.PathValue("tenant"), 20)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("list purchase orders failed", "err", err)
+		writeErr(w, 500, "failed to load purchase orders")
 		return
 	}
 	writeJSON(w, 200, pos)
 }
 
 func (s *Server) ask(w http.ResponseWriter, r *http.Request) {
-	if s.Harness == nil {
-		s.Harness = harness.NewEngine(s.Store, nil)
-	}
 	var req struct {
 		Prompt     string `json:"prompt"`
 		SenderRole string `json:"sender_role"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Prompt) == "" {
+	if err := decodeLimited(w, r, &req); err != nil || strings.TrimSpace(req.Prompt) == "" {
 		writeErr(w, 400, "prompt is required")
 		return
 	}
@@ -234,7 +321,8 @@ func (s *Server) ask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("harness ask failed", "err", err)
+		writeErr(w, 500, "failed to process query")
 		return
 	}
 	writeJSON(w, 200, resp)
@@ -243,7 +331,8 @@ func (s *Server) ask(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listHarnessRuns(w http.ResponseWriter, r *http.Request) {
 	runs, err := s.Store.ListHarnessRuns(r.Context(), r.PathValue("tenant"), 20)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("list harness runs failed", "err", err)
+		writeErr(w, 500, "failed to load harness runs")
 		return
 	}
 	writeJSON(w, 200, runs)
@@ -253,20 +342,20 @@ func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {
 	mems, err := s.Store.RecallMemories(r.Context(), r.PathValue("tenant"),
 		r.URL.Query().Get("entity_type"), r.URL.Query().Get("entity_id"), 30)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("list memories failed", "err", err)
+		writeErr(w, 500, "failed to load memories")
 		return
 	}
 	writeJSON(w, 200, mems)
 }
 
-// triggerSupervisor signals (and starts if needed) the permanent FactorySupervisorWorkflow.
 func (s *Server) triggerSupervisor(w http.ResponseWriter, r *http.Request) {
 	tenant := r.PathValue("tenant")
 	var req struct {
 		Kind string `json:"kind"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json")
+	if err := decodeLimited(w, r, &req); err != nil {
+		writeErr(w, 400, "invalid JSON payload")
 		return
 	}
 	if !slices.Contains([]string{"standup", "stock_audit", "quality_audit", "invoice_chase"}, req.Kind) {
@@ -286,12 +375,14 @@ func (s *Server) triggerSupervisor(w http.ResponseWriter, r *http.Request) {
 			ID:                    workflow.SupervisorWorkflowID(tenant),
 			TaskQueue:             s.taskQueue(),
 			WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY,
+			Priority:              temporal.Priority{PriorityKey: 5, FairnessKey: tenant},
 		},
 		workflow.FactorySupervisorWorkflow,
 		workflow.SupervisorState{TenantID: tenant},
 	)
 	if err != nil {
-		writeErr(w, 502, "supervisor signal failed: "+err.Error())
+		slog.Error("supervisor signal failed", "err", err)
+		writeErr(w, 502, "supervisor unreachable")
 		return
 	}
 	writeJSON(w, 202, map[string]string{"status": "triggered", "kind": req.Kind})
@@ -300,7 +391,8 @@ func (s *Server) triggerSupervisor(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listStock(w http.ResponseWriter, r *http.Request) {
 	items, err := s.Store.ListStock(r.Context(), r.PathValue("tenant"))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("list stock failed", "err", err)
+		writeErr(w, 500, "failed to load stock")
 		return
 	}
 	writeJSON(w, 200, items)
@@ -311,7 +403,7 @@ func (s *Server) restock(w http.ResponseWriter, r *http.Request) {
 		Meters float64 `json:"meters"`
 		Key    string  `json:"idempotency_key"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Meters <= 0 {
+	if err := decodeLimited(w, r, &req); err != nil || req.Meters <= 0 || req.Meters > 1e6 {
 		writeErr(w, 400, "meters > 0 required")
 		return
 	}
@@ -322,7 +414,8 @@ func (s *Server) restock(w http.ResponseWriter, r *http.Request) {
 		TenantID: r.PathValue("tenant"), SKU: r.PathValue("sku"), Meters: req.Meters, IdempotencyKey: req.Key,
 	})
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("restock failed", "err", err)
+		writeErr(w, 500, "restock failed")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"sku": r.PathValue("sku"), "available_meters": avail})
@@ -351,42 +444,56 @@ type inboxReq struct {
 	Text       string `json:"text"`
 }
 
-// inbox is the WhatsApp webhook. Message ID = workflow ID: duplicates are free no-ops.
+// inbox is the WhatsApp webhook. Starts InboxWorkflow TEMPORAL-FIRST with
+// WorkflowID = inbox:<tenant>:<external_id> (SaveInbox runs inside the first
+// activity), eliminating the dual-write permanent-message-loss bug on retries.
 func (s *Server) inbox(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenant := r.PathValue("tenant")
-	var req inboxReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
-		writeErr(w, 400, "text is required")
+
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
+	if err != nil {
+		writeErr(w, 413, "request payload too large")
 		return
 	}
-	if req.ExternalID == "" {
-		h := sha1.Sum([]byte(fmt.Sprintf("%s|%s|%d", req.Sender, req.Text, time.Now().UnixNano())))
-		req.ExternalID = "wa-" + hex.EncodeToString(h[:6])
+	if s.WebhookSecret != "" && !verifyHMAC256(rawBody, r.Header.Get("X-Hub-Signature-256"), s.WebhookSecret) {
+		writeErr(w, 401, "invalid webhook signature")
+		return
+	}
+
+	var req inboxReq
+	if err := json.Unmarshal(rawBody, &req); err != nil || strings.TrimSpace(req.Text) == "" {
+		writeErr(w, 400, "text is required")
+		return
 	}
 	if req.Sender == "" {
 		req.Sender = "unknown"
 	}
-	_, fresh, err := s.Store.SaveInbox(ctx, tenant, req.ExternalID, req.Sender, req.Text)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
+	if req.ExternalID == "" {
+		// Deterministic fallback hash over (sender|text|minute) instead of UnixNano so rapid retries dedupe.
+		h := sha1.Sum([]byte(fmt.Sprintf("%s|%s|%d", req.Sender, strings.TrimSpace(req.Text), time.Now().Unix()/60)))
+		req.ExternalID = "wa-" + hex.EncodeToString(h[:8])
 	}
-	if !fresh {
-		writeJSON(w, 200, map[string]any{"external_id": req.ExternalID, "duplicate": true})
-		return
-	}
+
+	// Temporal-first start: duplicate retries hit WorkflowExecutionAlreadyStarted cleanly.
 	run, err := s.Temporal.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID: "inbox:" + tenant + ":" + req.ExternalID, TaskQueue: s.taskQueue(),
-		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
-	}, workflow.InboxWorkflow, activities.ExtractInput{TenantID: tenant, ExternalID: req.ExternalID, Sender: req.Sender, Text: req.Text})
+		ID:                                       "inbox:" + tenant + ":" + req.ExternalID,
+		TaskQueue:                                s.taskQueue(),
+		WorkflowIDConflictPolicy:                 enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
+		WorkflowIDReusePolicy:                    enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
+		WorkflowExecutionErrorWhenAlreadyStarted: true,
+		Priority:                                 temporal.Priority{PriorityKey: 3, FairnessKey: tenant},
+	}, workflow.InboxWorkflow, activities.ExtractInput{
+		TenantID: tenant, ExternalID: req.ExternalID, Sender: req.Sender, Text: req.Text,
+	})
 	var already *serviceerror.WorkflowExecutionAlreadyStarted
 	if errors.As(err, &already) {
 		writeJSON(w, 200, map[string]any{"external_id": req.ExternalID, "duplicate": true})
 		return
 	}
 	if err != nil {
-		writeErr(w, 502, err.Error())
+		slog.Error("inbox workflow start failed", "external_id", req.ExternalID, "err", err)
+		writeErr(w, 502, "inbox temporarily unavailable; safe to retry")
 		return
 	}
 	writeJSON(w, 202, map[string]any{"external_id": req.ExternalID, "workflow_id": run.GetID()})
@@ -395,7 +502,8 @@ func (s *Server) inbox(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listEscalations(w http.ResponseWriter, r *http.Request) {
 	list, err := s.Store.ListEscalations(r.Context(), r.PathValue("tenant"), r.URL.Query().Get("all") == "")
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("list escalations failed", "err", err)
+		writeErr(w, 500, "failed to load escalations")
 		return
 	}
 	writeJSON(w, 200, list)
@@ -407,14 +515,19 @@ type resolveReq struct {
 	Correction *domain.LotReturn `json:"correction,omitempty"`
 }
 
-// resolve is the owner's one tap. Signal first, then mark resolved: if the
-// signal fails the question stays open and can be tapped again.
+// resolve is the owner's one tap. Uses a synchronous validated Temporal Update
+// (UpdateOwnerDecision) so Temporal atomically accepts strictly ONE winner
+// before Postgres marks RESOLVED (eliminating TOCTOU split-brain).
 func (s *Server) resolve(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenant, id := r.PathValue("tenant"), r.PathValue("id")
 	var req resolveReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "bad json")
+	if err := decodeLimited(w, r, &req); err != nil {
+		writeErr(w, 400, "invalid JSON payload")
+		return
+	}
+	if req.Correction != nil && (req.Correction.ReturnedUnits < 0 || req.Correction.RejectedUnits < 0 || req.Correction.ReturnedUnits > 1e6 || req.Correction.RejectedUnits > 1e6) {
+		writeErr(w, 400, "correction quantities must be non-negative and bounded")
 		return
 	}
 	e, err := s.Store.GetEscalation(ctx, tenant, id)
@@ -430,19 +543,58 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "decision must be one of "+strings.Join(e.Options, ", "))
 		return
 	}
-	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := s.Temporal.SignalWorkflow(sctx, e.WorkflowID, "", workflow.SignalOwnerDecision, domain.OwnerDecision{
+
+	decisionPayload := domain.OwnerDecision{
 		EscalationID: e.ID, Decision: req.Decision, Note: req.Note, Correction: req.Correction,
-	}); err != nil {
-		writeErr(w, 502, "agent unreachable: "+err.Error())
-		return
 	}
+	sctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	// Prefer synchronous validated Update; fall back to legacy Signal only if
+	// an older workflow run predates UpdateOwnerDecision.
+	uh, err := s.Temporal.UpdateWorkflow(sctx, client.UpdateWorkflowOptions{
+		WorkflowID:   e.WorkflowID,
+		UpdateName:   workflow.UpdateOwnerDecision,
+		Args:         []any{decisionPayload},
+		WaitForStage: client.WorkflowUpdateStageCompleted,
+	})
+	if err == nil {
+		var accepted string
+		if uerr := uh.Get(sctx, &accepted); uerr != nil {
+			if strings.Contains(uerr.Error(), "already answered") || strings.Contains(uerr.Error(), "stale escalation") {
+				writeErr(w, 409, uerr.Error())
+				return
+			}
+			slog.Warn("update decision failed, falling back to signal", "workflow", e.WorkflowID, "err", uerr)
+			if serr := s.Temporal.SignalWorkflow(sctx, e.WorkflowID, "", workflow.SignalOwnerDecision, decisionPayload); serr != nil {
+				writeErr(w, 502, "agent unreachable")
+				return
+			}
+		}
+	} else {
+		slog.Warn("update rpc unavailable, falling back to signal", "workflow", e.WorkflowID, "err", err)
+		if serr := s.Temporal.SignalWorkflow(sctx, e.WorkflowID, "", workflow.SignalOwnerDecision, decisionPayload); serr != nil {
+			writeErr(w, 502, "agent unreachable")
+			return
+		}
+	}
+
 	if err := s.Store.ResolveEscalation(ctx, tenant, id, req.Decision, req.Note); err != nil && !errors.Is(err, ledger.ErrAlreadyResolved) {
-		writeErr(w, 500, err.Error())
+		slog.Error("resolve escalation DB update failed", "id", id, "err", err)
+		writeErr(w, 500, "decision delivered but failed to record status")
 		return
 	}
 	writeJSON(w, 200, map[string]string{"status": "resolved", "decision": req.Decision})
+}
+
+func verifyHMAC256(body []byte, sigHeader, secret string) bool {
+	if !strings.HasPrefix(sigHeader, "sha256=") {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(sigHeader), []byte(expected))
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

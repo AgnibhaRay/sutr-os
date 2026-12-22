@@ -14,9 +14,9 @@ Read **[VERIFICATION.md](./VERIFICATION.md)** in full. It contains:
   2. Postgres append-only triggers & uniqueness constraints
   3. Live mid-payout worker crash (`KEDON_CHAOS_CRASH_AFTER_TRANSFER=true`) & duplicate bill blocking
   4. Concurrent fabric stock oversell stress test & cancellation Saga (`ReleaseStock`)
-  5. Live Company Manager orchestration (`POST /manage`), `PurchaseWorkflow`, `SignalReassignLot`, `shared_context`, and `agent_messages`
-  6. Multi-year `FactorySupervisorWorkflow` (`ContinueAsNew`), Temporal Schedules, and `workflow.GetVersion` replay safety
-  7. RBAC (`owner` / `manager` / `karigar`) & indirect prompt-injection tool-allowlist enforcement
+  5. Live Company Manager orchestration (`POST /manage`), `PurchaseWorkflow`, synchronous Temporal Updates (`UpdateOwnerDecision`, `UpdateReassignLot`), `shared_context`, and `agent_messages`
+  6. Multi-year `FactorySupervisorWorkflow` (`ContinueAsNew`), jittered Temporal Schedules, dual queues (`kedon-fleet` + `kedon-llm`), and `workflow.GetVersion` / `WorkflowReplayer` replay safety
+  7. Fail-closed RBAC (empty role / `karigar` / `manager` / `owner`), HMAC/Bearer guards, `AES-256-GCM` payload codec, and indirect prompt-injection / hallucination guards
   8. Load & latency benchmarks (`/dashboard` parallel `errgroup` p50/p95, concurrent `/inbox` webhook bursts, multi-worker failover)
 
 ## Rules for Your Audit

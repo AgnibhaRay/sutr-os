@@ -3,7 +3,9 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/AryaMajumder38/kedon-agent/internal/domain"
@@ -147,21 +149,35 @@ Then return ONLY a JSON object with:
 Never invent karigar names or numbers.`
 
 // TriageLateLot investigates a late lot using bounded read-only tool calls and
-// returns a grounded proposal. Falls back cleanly to a deterministic planner.
+// returns a grounded proposal. Transient 429/5xx LLM errors are propagated on
+// early attempts (when propagateTransient is true) so Temporal retries before
+// falling back to heuristics.
 func (f *FactoryAgents) TriageLateLot(ctx context.Context, req TriageRequest) (TriageProposal, error) {
+	return f.TriageLateLotWithRetry(ctx, req, false)
+}
+
+// TriageLateLotWithRetry allows Temporal activities to retry transient LLM
+// errors on early attempts before degrading gracefully to heuristics.
+func (f *FactoryAgents) TriageLateLotWithRetry(ctx context.Context, req TriageRequest, propagateTransient bool) (TriageProposal, error) {
 	remaining := req.Issued - req.Returned - req.Rejected
 	if f.Runner != nil && f.Runner.APIKey != "" {
 		user := fmt.Sprintf(
 			"Lot %s (%s stage, role=%s) with %s is overdue after %d reminders. Issued=%v, Returned=%v, Rejected=%v, Missing=%v %s. Investigate candidates and memories, then propose the best action.",
 			req.LotCode, req.Stage, req.Role, req.KarigarName, req.Chases, req.Issued, req.Returned, req.Rejected, remaining, req.Unit,
 		)
-		raw, trace, err := f.Runner.Run(ctx, triageSystemPrompt, user, f.readOnlyTools(req.TenantID))
+		res, err := f.Runner.RunWithUsage(ctx, triageSystemPrompt, user, f.readOnlyTools(req.TenantID))
 		if err == nil {
 			var p TriageProposal
-			if json.Unmarshal([]byte(raw), &p) == nil && validTriageAction(p.Action) && p.Reason != "" {
+			if json.Unmarshal([]byte(res.Content), &p) == nil && validTriageAction(p.Action) && p.Reason != "" {
 				p.Source = "llm:" + f.Runner.Model
-				p.Trace = trace
+				p.Trace = res.Trace
 				return p, nil
+			}
+		} else {
+			slog.Warn("triage LLM failed", "lot", req.LotCode, "err", err)
+			var he *HTTPError
+			if propagateTransient && errors.As(err, &he) && he.IsRetryable() {
+				return TriageProposal{}, err
 			}
 		}
 	}

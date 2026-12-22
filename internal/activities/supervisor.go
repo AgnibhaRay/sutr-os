@@ -46,7 +46,9 @@ func (a *Activities) TriageLateLot(ctx context.Context, in TriageInput) (agent.T
 			Reason: "Default suggestion: extend 2 days or close short.", Confidence: 0.7, Source: "fallback",
 		}, nil
 	}
-	prop, err := a.Agents.TriageLateLot(ctx, agent.TriageRequest{
+	tryHeartbeat(ctx, "triage_start")
+	propagateTransient := tryAttempt(ctx) < 3
+	prop, err := a.Agents.TriageLateLotWithRetry(ctx, agent.TriageRequest{
 		TenantID:    in.TenantID,
 		LotCode:     in.Lot.LotCode,
 		Stage:       in.Stage.Name,
@@ -57,7 +59,7 @@ func (a *Activities) TriageLateLot(ctx context.Context, in TriageInput) (agent.T
 		Returned:    in.Returned,
 		Rejected:    in.Rejected,
 		Chases:      in.Chases,
-	})
+	}, propagateTransient)
 	if err != nil {
 		return prop, err
 	}

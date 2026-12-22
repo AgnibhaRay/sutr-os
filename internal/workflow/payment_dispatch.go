@@ -39,7 +39,7 @@ type PaymentResult struct {
 //  3. The same idempotency key goes to the bank on every retry, so a crash after
 //     the transfer but before MarkPaid can never move money twice.
 func PaymentWorkflow(ctx workflow.Context, in PaymentInput) (PaymentResult, error) {
-	ctx = withActivityDefaults(ctx)
+	ctx = withTenantPriority(withActivityDefaults(ctx), in.Request.TenantID, 1)
 	req := in.Request
 	// Policy: system-computed payouts are autonomous up to the limit.
 	// Unsolicited bills ALWAYS need the owner.
@@ -129,7 +129,7 @@ func PaymentWorkflow(ctx workflow.Context, in PaymentInput) (PaymentResult, erro
 	}
 
 	var tr bank.TransferResult
-	if err := workflow.ExecuteActivity(withMoneyOptions(ctx), acts.ExecuteTransfer, activities.TransferInput{
+	if err := workflow.ExecuteActivity(withMoneyOptions(ctx, req.TenantID), acts.ExecuteTransfer, activities.TransferInput{
 		TenantID: req.TenantID, PaymentID: rr.PaymentID, IdempotencyKey: req.IdempotencyKey,
 		Beneficiary: req.KarigarName, AmountPaise: req.AmountPaise,
 		Narration: fmt.Sprintf("Kedon %s %s", req.LotCode, req.Stage),
@@ -175,7 +175,7 @@ type DispatchResult struct {
 // DispatchWorkflow is the Dispatch agent: QC gate → ship → wait for proof of
 // delivery (chasing the carrier) → invoice the buyer.
 func DispatchWorkflow(ctx workflow.Context, in DispatchInput) (DispatchResult, error) {
-	ctx = withActivityDefaults(ctx)
+	ctx = withTenantPriority(withActivityDefaults(ctx), in.TenantID, 3)
 	short := domain.ShipShortfallPct(in.Ordered, in.Ready)
 	if short > in.Policy.MaxShipShortfallPct {
 		d, err := askOwner(ctx, in.Policy, activities.EscalateInput{
@@ -210,6 +210,7 @@ func DispatchWorkflow(ctx workflow.Context, in DispatchInput) (DispatchResult, e
 	ch := workflow.GetSignalChannel(ctx, SignalDelivery)
 	var conf domain.DeliveryConfirmation
 	wait := in.Policy.Days(in.Policy.TransitDays)
+	const maxCarrierChases = 10
 	for chase := 1; ; chase++ {
 		got := false
 		timerCtx, cancel := workflow.WithCancel(ctx)
@@ -218,12 +219,18 @@ func DispatchWorkflow(ctx workflow.Context, in DispatchInput) (DispatchResult, e
 		sel.AddFuture(workflow.NewTimer(timerCtx, wait), func(workflow.Future) {})
 		sel.Select(ctx)
 		cancel()
+		// Critical: abort cleanly on workflow cancellation instead of infinite spin.
+		if ctx.Err() != nil {
+			return DispatchResult{}, ctx.Err()
+		}
 		if got {
 			break
 		}
-		note(ctx, in.TenantID, in.OrderID, domain.AgentDispatch, "chased",
-			fmt.Sprintf("No proof of delivery yet for %s (%s). Pinged %s, check %d.", in.OrderCode, sh.TrackingRef, sh.Carrier, chase),
-			fmt.Sprintf("carrier-chase:%s:%d", in.OrderID, chase))
+		if chase <= maxCarrierChases {
+			note(ctx, in.TenantID, in.OrderID, domain.AgentDispatch, "chased",
+				fmt.Sprintf("No proof of delivery yet for %s (%s). Pinged %s, check %d.", in.OrderCode, sh.TrackingRef, sh.Carrier, chase),
+				fmt.Sprintf("carrier-chase:%s:%d", in.OrderID, chase))
+		}
 		wait = maxDur(in.Policy.Day(), time.Second)
 	}
 

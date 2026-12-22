@@ -44,19 +44,22 @@ type AskRequest struct {
 
 // AskResponse is the verified, auditable answer from the selected harness.
 type AskResponse struct {
-	Harness      string       `json:"harness"`
-	Intent       Intent       `json:"intent"`
-	Answer       string       `json:"answer"`
-	Highlights   []string     `json:"highlights,omitempty"`
-	Data         any          `json:"data,omitempty"`
-	ToolsAllowed []string     `json:"tools_allowed"`
-	ToolsCalled  []string     `json:"tools_called"`
-	BlockedTools []string     `json:"blocked_tools"`
-	Trace        []agent.Step `json:"trace,omitempty"`
-	Steps        int          `json:"steps"`
-	LatencyMs    int          `json:"latency_ms"`
-	Source       string       `json:"source"`
-	Verified     bool         `json:"verified"`
+	Harness          string       `json:"harness"`
+	Intent           Intent       `json:"intent"`
+	Answer           string       `json:"answer"`
+	Highlights       []string     `json:"highlights,omitempty"`
+	Data             any          `json:"data,omitempty"`
+	ToolsAllowed     []string     `json:"tools_allowed"`
+	ToolsCalled      []string     `json:"tools_called"`
+	BlockedTools     []string     `json:"blocked_tools"`
+	Trace            []agent.Step `json:"trace,omitempty"`
+	Steps            int          `json:"steps"`
+	LatencyMs        int          `json:"latency_ms"`
+	PromptTokens     int          `json:"prompt_tokens,omitempty"`
+	CompletionTokens int          `json:"completion_tokens,omitempty"`
+	TotalTokens      int          `json:"total_tokens,omitempty"`
+	Source           string       `json:"source"`
+	Verified         bool         `json:"verified"`
 }
 
 // VerifiedOutput is produced by a harness's deterministic verifier or offline fallback.
@@ -121,19 +124,23 @@ func (e *Engine) Ask(ctx context.Context, req AskRequest) (AskResponse, error) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		return AskResponse{}, errors.New("prompt is required")
 	}
+	// Fail-closed Layer 0 RBAC: empty/missing sender_role is NEVER upgraded to owner.
 	role := strings.ToLower(strings.TrimSpace(req.SenderRole))
-	if role == "" {
-		role = "owner"
-	}
-
 	intent := ClassifyIntent(req.Prompt)
 	spec, ok := e.Specs[intent]
 	if !ok {
 		return AskResponse{}, fmt.Errorf("no harness registered for intent %q", intent)
 	}
 
-	// Layer 0: sender-role RBAC before touching any context or LLM.
-	if len(spec.AllowedRoles) > 0 && !slices.Contains(spec.AllowedRoles, role) {
+	if role == "" || (len(spec.AllowedRoles) > 0 && !slices.Contains(spec.AllowedRoles, role)) {
+		if e.Store != nil {
+			_ = e.Store.RecordHarnessRun(ctx, ledger.HarnessRun{
+				TenantID: req.TenantID, HarnessName: spec.Name, Intent: string(intent),
+				SenderRole: role, Prompt: req.Prompt, Answer: "RBAC_DENIED",
+				BlockedTools: []string{"rbac_denied"}, LatencyMs: int(time.Since(start).Milliseconds()),
+				Source: "rbac-guard", Verified: false,
+			})
+		}
 		return AskResponse{}, fmt.Errorf("%w: role %q cannot invoke %s", ErrForbidden, role, spec.Name)
 	}
 
@@ -170,6 +177,7 @@ func (e *Engine) Ask(ctx context.Context, req AskRequest) (AskResponse, error) {
 	var (
 		out          VerifiedOutput
 		trace        []agent.Step
+		usage        agent.Usage
 		toolsCalled  []string
 		blockedTools []string
 		source       = "deterministic"
@@ -181,25 +189,33 @@ func (e *Engine) Ask(ctx context.Context, req AskRequest) (AskResponse, error) {
 		if spec.MaxSteps > 0 {
 			r.MaxSteps = spec.MaxSteps
 		}
-		userPrompt := fmt.Sprintf("Owner request: %s\n\nGrounded factory context (authoritative — do not override numbers):\n%s", req.Prompt, ctxText)
-		raw, steps, err := r.Run(hctx, spec.SystemPrompt, userPrompt, tools)
-		trace = steps
-		for _, st := range steps {
+		userPrompt := fmt.Sprintf(
+			"<owner_request>\n%s\n</owner_request>\n\n<grounded_factory_context authoritative=\"true\">\n%s\n</grounded_factory_context>",
+			req.Prompt, ctxText,
+		)
+		res, err := r.RunWithUsage(hctx, spec.SystemPrompt, userPrompt, tools)
+		trace, usage = res.Trace, res.Usage
+		for _, st := range res.Trace {
 			if allowedSet[st.Tool] {
 				toolsCalled = append(toolsCalled, st.Tool)
 			} else {
 				blockedTools = append(blockedTools, st.Tool)
 			}
 		}
-		if err == nil && spec.Verify != nil {
-			if v, ok := spec.Verify(raw, hydrated); ok {
+		// Security invariant: if the LLM attempted ANY non-allowlisted tool
+		// (indirect prompt injection), NEVER trust its text output — force the
+		// deterministic grounded fallback.
+		if err == nil && len(blockedTools) == 0 && spec.Verify != nil {
+			if v, ok := spec.Verify(res.Content, hydrated); ok {
 				out, gotVerified = v, true
 				source = "llm:" + r.Model
+			} else {
+				source = "deterministic(verifier-fallback)"
 			}
 		}
 	}
 
-	// Step 3: Deterministic fallback (offline mode, LLM outage, or failed verification).
+	// Step 3: Deterministic fallback (offline mode, LLM outage, blocked tool, or failed verification).
 	if !gotVerified {
 		var err error
 		out, err = spec.Fallback(hctx, req.TenantID, req.Prompt, hydrated)
@@ -213,19 +229,22 @@ func (e *Engine) Ask(ctx context.Context, req AskRequest) (AskResponse, error) {
 
 	latencyMs := int(time.Since(start).Milliseconds())
 	resp := AskResponse{
-		Harness:      spec.Name,
-		Intent:       intent,
-		Answer:       out.Answer,
-		Highlights:   out.Highlights,
-		Data:         out.Data,
-		ToolsAllowed: allowedNames,
-		ToolsCalled:  nonNilSlice(toolsCalled),
-		BlockedTools: nonNilSlice(blockedTools),
-		Trace:        trace,
-		Steps:        len(trace),
-		LatencyMs:    latencyMs,
-		Source:       source,
-		Verified:     out.Verified,
+		Harness:          spec.Name,
+		Intent:           intent,
+		Answer:           out.Answer,
+		Highlights:       out.Highlights,
+		Data:             out.Data,
+		ToolsAllowed:     allowedNames,
+		ToolsCalled:      nonNilSlice(toolsCalled),
+		BlockedTools:     nonNilSlice(blockedTools),
+		Trace:            trace,
+		Steps:            len(trace),
+		LatencyMs:        latencyMs,
+		PromptTokens:     usage.PromptTokens,
+		CompletionTokens: usage.CompletionTokens,
+		TotalTokens:      usage.TotalTokens,
+		Source:           source,
+		Verified:         out.Verified,
 	}
 
 	// Step 4: Record append-only telemetry for evals & security audits (best-effort if store is nil in unit tests).
@@ -234,7 +253,9 @@ func (e *Engine) Ask(ctx context.Context, req AskRequest) (AskResponse, error) {
 			TenantID: req.TenantID, HarnessName: resp.Harness, Intent: string(resp.Intent),
 			SenderRole: role, Prompt: req.Prompt, Answer: resp.Answer,
 			ToolsAllowed: resp.ToolsAllowed, ToolsCalled: resp.ToolsCalled, BlockedTools: resp.BlockedTools,
-			Steps: resp.Steps, LatencyMs: resp.LatencyMs, Source: resp.Source, Verified: resp.Verified,
+			Steps: resp.Steps, LatencyMs: resp.LatencyMs,
+			PromptTokens: resp.PromptTokens, CompletionTokens: resp.CompletionTokens, TotalTokens: resp.TotalTokens,
+			Source: resp.Source, Verified: resp.Verified,
 		})
 	}
 	return resp, nil

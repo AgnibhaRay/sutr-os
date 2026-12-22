@@ -1,5 +1,5 @@
 // Command api serves the order intake API, the inbox webhook, owner decisions,
-// and the live fleet console at http://localhost:8080.
+// Company Manager directives, and the live fleet console at http://localhost:8080.
 package main
 
 import (
@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	tlog "go.temporal.io/sdk/log"
 
 	"github.com/AryaMajumder38/kedon-agent/internal/agent"
 	"github.com/AryaMajumder38/kedon-agent/internal/api"
+	"github.com/AryaMajumder38/kedon-agent/internal/codec"
 	"github.com/AryaMajumder38/kedon-agent/internal/config"
 	"github.com/AryaMajumder38/kedon-agent/internal/harness"
 	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
@@ -35,7 +37,12 @@ func main() {
 	}
 	defer store.Close()
 
-	c, err := dialTemporal(cfg)
+	dc, err := codec.DataConverter(cfg.EncryptionKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	c, err := dialTemporal(cfg, dc)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -44,10 +51,12 @@ func main() {
 	var runner *agent.Runner
 	if cfg.LLMAPIKey != "" {
 		runner = &agent.Runner{
-			BaseURL:  cfg.LLMBaseURL,
-			APIKey:   cfg.LLMAPIKey,
-			Model:    cfg.LLMModel,
-			MaxSteps: 4,
+			BaseURL:         cfg.LLMBaseURL,
+			APIKey:          cfg.LLMAPIKey,
+			Model:           cfg.LLMModel,
+			MaxSteps:        4,
+			MaxTokens:       768,
+			MaxToolsPerStep: 4,
 			HTTP: &http.Client{
 				Timeout: 20 * time.Second,
 				Transport: &http.Transport{
@@ -64,12 +73,14 @@ func main() {
 
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
-		Handler: (&api.Server{
-			Store:     store,
-			Temporal:  c,
-			TaskQueue: cfg.TaskQueue,
-			Harness:   h,
-			Manager:   mgr,
+		Handler: api.NewServer(api.Options{
+			Store:         store,
+			Temporal:      c,
+			TaskQueue:     cfg.TaskQueue,
+			Harness:       h,
+			Manager:       mgr,
+			APIKey:        cfg.APIKey,
+			WebhookSecret: cfg.WebhookSecret,
 		}).Routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -79,7 +90,13 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		slog.Info("kedon api + console", "url", "http://localhost"+cfg.HTTPAddr, "task_queue", cfg.TaskQueue)
+		slog.Info("kedon api + console",
+			"url", "http://localhost"+cfg.HTTPAddr,
+			"task_queue", cfg.TaskQueue,
+			"api_auth", cfg.APIKey != "",
+			"webhook_hmac", cfg.WebhookSecret != "",
+			"payload_encryption", cfg.EncryptionKey != "",
+		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -101,11 +118,12 @@ func main() {
 	}
 }
 
-func dialTemporal(cfg config.Config) (client.Client, error) {
+func dialTemporal(cfg config.Config, dc converter.DataConverter) (client.Client, error) {
 	opts := client.Options{
-		HostPort:  cfg.TemporalAddress,
-		Namespace: cfg.Namespace,
-		Logger:    tlog.NewStructuredLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))),
+		HostPort:      cfg.TemporalAddress,
+		Namespace:     cfg.Namespace,
+		DataConverter: dc,
+		Logger:        tlog.NewStructuredLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))),
 	}
 	var err error
 	for range 20 {

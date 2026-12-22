@@ -75,7 +75,7 @@ Explain the grounded Assessment clearly in 2 short sentences using ONLY the exac
 						}
 						p := e.policyFor(ctx, tenantID)
 						now := time.Now()
-						return domain.AssessOrder(p, a.Quantity, int64(a.UnitPriceRupees*100), now, now.Add(p.Days(a.DueInDays))), nil
+						return domain.AssessOrder(p, a.Quantity, int64(math.Round(a.UnitPriceRupees*100)), now, now.Add(p.Days(a.DueInDays))), nil
 					},
 				},
 				{
@@ -98,10 +98,12 @@ Explain the grounded Assessment clearly in 2 short sentences using ONLY the exac
 			needed := math.Round(float64(qty)*p.FabricMetersPerPiece*100) / 100
 			var avail float64
 			if e.Store != nil {
-				if stock, err := e.Store.ListStock(ctx, tenantID); err == nil {
-					for _, s := range stock {
-						avail += s.Available
-					}
+				stock, err := e.Store.ListStock(ctx, tenantID)
+				if err != nil {
+					return "", nil, err
+				}
+				for _, s := range stock {
+					avail += s.Available
 				}
 			}
 			h := quoteHydrated{Qty: qty, UnitPaise: unitPaise, DaysAvail: days, NeededMeters: needed, AvailMeters: avail, Assessment: as}
@@ -114,6 +116,9 @@ Explain the grounded Assessment clearly in 2 short sentences using ONLY the exac
 				return VerifiedOutput{}, false
 			}
 			h := hydrated.(quoteHydrated)
+			if !rupeesGrounded(ans, h.UnitPaise, h.Assessment.OrderValuePaise, h.Assessment.PlannedCostPaise, h.Assessment.MarginPaise, h.Assessment.FabricCostPaise) {
+				return VerifiedOutput{}, false
+			}
 			return VerifiedOutput{Answer: ans, Highlights: quoteHighlights(h), Data: h, Verified: true}, true
 		},
 		Fallback: func(_ context.Context, _, _ string, hydrated any) (VerifiedOutput, error) {
@@ -207,15 +212,19 @@ Summarize where the factory is losing money using ONLY the SQL-grounded leak_fin
 		ContextLoader: func(ctx context.Context, tenantID, _ string) (string, any, error) {
 			var h leakHydrated
 			if e.Store != nil {
-				if d, err := e.Store.Dashboard(ctx, tenantID); err == nil {
-					h.Findings = d.Findings
-					h.TotalLeaksPaise = d.Stats.LeaksFoundPaise
-					h.SharedContext = d.SharedContext
+				d, err := e.Store.Dashboard(ctx, tenantID)
+				if err != nil {
+					return "", nil, err
 				}
-				if snap, err := e.Store.FactorySnapshot(ctx, tenantID); err == nil {
-					h.QualityAlerts = snap.QualityAlerts
-					h.OverdueInvoices = snap.OverdueInvoices
+				h.Findings = d.Findings
+				h.TotalLeaksPaise = d.Stats.LeaksFoundPaise
+				h.SharedContext = d.SharedContext
+				snap, err := e.Store.FactorySnapshot(ctx, tenantID)
+				if err != nil {
+					return "", nil, err
 				}
+				h.QualityAlerts = snap.QualityAlerts
+				h.OverdueInvoices = snap.OverdueInvoices
 			}
 			raw, _ := json.Marshal(h)
 			return string(raw), h, nil
@@ -226,6 +235,16 @@ Summarize where the factory is losing money using ONLY the SQL-grounded leak_fin
 				return VerifiedOutput{}, false
 			}
 			h := hydrated.(leakHydrated)
+			allowed := []int64{0, h.TotalLeaksPaise}
+			for _, f := range h.Findings {
+				allowed = append(allowed, f.AmountPaise)
+			}
+			for _, inv := range h.OverdueInvoices {
+				allowed = append(allowed, inv.AmountPaise)
+			}
+			if !rupeesGrounded(ans, allowed...) {
+				return VerifiedOutput{}, false
+			}
 			return VerifiedOutput{Answer: ans, Highlights: leakHighlights(h), Data: h, Verified: true}, true
 		},
 		Fallback: func(_ context.Context, _, _ string, hydrated any) (VerifiedOutput, error) {
@@ -273,7 +292,27 @@ type planHydrated struct {
 	AgentMessages []ledger.AgentMessage
 }
 
-var reAskLot = regexp.MustCompile(`(?i)\b(M\d{4})\b`)
+var reAskLot = regexp.MustCompile(`(?i)\b(M\d{4,})\b`)
+var reRupeeMention = regexp.MustCompile(`₹\s*([\d,]+(?:\.\d{1,2})?)`)
+
+// rupeesGrounded verifies every ₹ amount cited in an LLM answer matches a
+// deterministic value from hydrated Postgres/domain data.
+func rupeesGrounded(ans string, allowedPaise ...int64) bool {
+	allowed := map[int64]bool{}
+	for _, p := range allowedPaise {
+		allowed[p] = true
+	}
+	for _, m := range reRupeeMention.FindAllStringSubmatch(ans, -1) {
+		f, err := strconv.ParseFloat(strings.ReplaceAll(m[1], ",", ""), 64)
+		if err != nil {
+			return false
+		}
+		if !allowed[int64(math.Round(f*100))] {
+			return false
+		}
+	}
+	return true
+}
 
 func (e *Engine) productionPlanSpec() Spec {
 	return Spec{
@@ -336,13 +375,18 @@ Build a concise, prioritized action plan from the live orders, lots, and escalat
 						h.LotMatch = &ref
 					}
 				}
-				h.Snapshot, _ = e.Store.FactorySnapshot(ctx, tenantID)
-				if d, err := e.Store.Dashboard(ctx, tenantID); err == nil {
-					h.Orders = d.Orders
-					h.Escalations = d.Escalations
-					h.SharedContext = d.SharedContext
-					h.AgentMessages = d.AgentMessages
+				var err error
+				if h.Snapshot, err = e.Store.FactorySnapshot(ctx, tenantID); err != nil {
+					return "", nil, err
 				}
+				d, err := e.Store.Dashboard(ctx, tenantID)
+				if err != nil {
+					return "", nil, err
+				}
+				h.Orders = d.Orders
+				h.Escalations = d.Escalations
+				h.SharedContext = d.SharedContext
+				h.AgentMessages = d.AgentMessages
 			}
 			raw, _ := json.Marshal(h)
 			return string(raw), h, nil

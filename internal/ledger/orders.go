@@ -68,6 +68,7 @@ type NewOrder struct {
 	UnitPricePaise int64
 	FabricSKU      string
 	DueDate        time.Time
+	IdempotencyKey string
 }
 
 // Order is an order row.
@@ -101,12 +102,21 @@ func scanOrder(row pgx.Row) (Order, error) {
 	return o, err
 }
 
-// CreateOrder inserts an order; workflow ID is derived from the generated UUID.
+// CreateOrder inserts an order idempotently when IdempotencyKey is set.
 func (s *Store) CreateOrder(ctx context.Context, n NewOrder) (Order, error) {
 	id := uuid.NewString()
 	sku := n.FabricSKU
 	if sku == "" {
 		sku = "cambric-ivory"
+	}
+	if n.IdempotencyKey != "" {
+		return scanOrder(s.Pool.QueryRow(ctx, `
+			INSERT INTO orders (id, tenant_id, buyer_name, buyer_phone, item_name, quantity, unit_price_paise, fabric_sku, due_date, workflow_id, idempotency_key)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL
+			DO UPDATE SET updated_at = orders.updated_at
+			RETURNING `+orderCols,
+			id, n.TenantID, n.BuyerName, n.BuyerPhone, n.ItemName, n.Quantity, n.UnitPricePaise, sku, n.DueDate, "order:"+id, n.IdempotencyKey))
 	}
 	return scanOrder(s.Pool.QueryRow(ctx, `
 		INSERT INTO orders (id, tenant_id, buyer_name, buyer_phone, item_name, quantity, unit_price_paise, fabric_sku, due_date, workflow_id)

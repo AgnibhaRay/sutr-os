@@ -49,7 +49,7 @@ func (s *Store) UpsertLots(ctx context.Context, tenantID, orderID string, stage 
 				return err
 			}
 			a.WorkflowID = "lot:" + a.LotID
-			if _, err := tx.Exec(ctx, `UPDATE lots SET workflow_id = $2 WHERE id = $1`, a.LotID, a.WorkflowID); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE lots SET workflow_id = $3 WHERE tenant_id = $1 AND id = $2`, tenantID, a.LotID, a.WorkflowID); err != nil {
 				return err
 			}
 			out = append(out, a)
@@ -153,7 +153,7 @@ func (s *Store) CloseLot(ctx context.Context, tenantID, lotID, karigarID, status
 				rework = 1
 			}
 			if _, err := tx.Exec(ctx, `UPDATE karigars SET completed_lots = completed_lots + 1,
-				rework_count = rework_count + $2 WHERE id = $1`, karigarID, rework); err != nil {
+				rework_count = rework_count + $3 WHERE tenant_id = $1 AND id = $2`, tenantID, karigarID, rework); err != nil {
 				return err
 			}
 		}

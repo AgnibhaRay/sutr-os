@@ -146,21 +146,25 @@ func (s *Store) Dashboard(ctx context.Context, tenantID string) (Dashboard, erro
 				&o.UnitPricePaise, &o.FabricSKU, &o.DueDate, &o.Status, &o.CurrentStage, &o.WorkflowID, &o.CreatedAt, &o.Assessment)
 			return o, err
 		})
-		return err
-	})
-
-	g.Go(func() error {
-		rows, err := s.Pool.Query(gctx, `
+		if err != nil || len(d.Orders) == 0 {
+			return err
+		}
+		// Scope lots query strictly to the 20 visible orders (eliminates full-history table scans).
+		orderIDs := make([]string, len(d.Orders))
+		for i, o := range d.Orders {
+			orderIDs[i] = o.ID
+		}
+		lrows, err := s.Pool.Query(gctx, `
 			SELECT l.order_id, l.id, l.lot_code, l.stage, k.name, l.unit, l.pieces_in, l.pieces_out,
 			       b.issued::float8, b.returned::float8, b.rejected::float8, l.status, l.chase_count, l.sla_due_at,
-			       COALESCE((SELECT amount_paise FROM payments p WHERE p.lot_id = l.id AND p.status = 'PAID'), 0)
+			       COALESCE((SELECT amount_paise FROM payments p WHERE p.tenant_id = l.tenant_id AND p.lot_id = l.id AND p.status = 'PAID' LIMIT 1), 0)
 			FROM lots l JOIN karigars k ON k.id = l.karigar_id JOIN lot_balances b ON b.lot_id = l.id
-			WHERE l.tenant_id = $1 ORDER BY l.created_at, l.seq`, tenantID)
+			WHERE l.tenant_id = $1 AND l.order_id = ANY($2::uuid[]) ORDER BY l.created_at, l.seq`, tenantID, orderIDs)
 		if err != nil {
 			return err
 		}
 		m := map[string][]LotView{}
-		_, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (struct{}, error) {
+		_, err = pgx.CollectRows(lrows, func(r pgx.CollectableRow) (struct{}, error) {
 			var orderID string
 			var l LotView
 			err := r.Scan(&orderID, &l.ID, &l.Code, &l.Stage, &l.Karigar, &l.Unit, &l.PiecesIn, &l.PiecesOut,

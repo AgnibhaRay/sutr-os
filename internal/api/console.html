@@ -491,7 +491,7 @@ function renderPayments(list) {
 
 function renderAgentSessions(list) {
   $('agent-sessions').replaceChildren(...(list.length ? list.map(s => h('tr', {},
-    h('td', {}, h('span', { class: `a-${s.agent_name}` }, s.agent_name)),
+    h('td', {}, h('a', { href: `/agents#session=${encodeURIComponent(s.workflow_id)}`, class: `a-${s.agent_name}`, style: 'text-decoration:none' }, s.agent_name)),
     h('td', { class: 'mono' }, s.status),
     h('td', { class: 'r mono' }, s.turns),
     h('td', { class: 'r mono' }, s.writes_executed)))
@@ -568,39 +568,84 @@ async function quickAsk(text) {
   f.requestSubmit();
 }
 
-$('ask-form').addEventListener('submit', async e => {
-  e.preventDefault();
-  const f = e.target;
-  const body = Object.fromEntries(new FormData(f));
-  const box = $('ask-result');
-  box.hidden = false;
-  box.className = 'ask-out';
-  box.replaceChildren(h('div', { class: 'hint' }, 'Company Manager coordinating agents…'));
-  const r = await fetch(`${API}/manage`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  const j = await r.json();
-  if (!r.ok) {
-    box.className = 'ask-out err';
-    box.replaceChildren(h('div', {}, `Blocked (HTTP ${r.status}): ${j.error || 'Forbidden'}`));
-    return;
-  }
-  box.replaceChildren(
-    h('p', { class: 'ask-ans' }, j.final_answer || j.answer || `Agent session ${j.workflow_id} (${j.status})`),
+let askStream = null;
+function renderAgentBox(box, j, fallbackAgent) {
+  const wfLink = j.workflow_id
+    ? h('a', { href: `/agents#session=${encodeURIComponent(j.workflow_id)}`, style: 'color:var(--blue2);margin-left:8px' }, 'Open in Agent Harness UI ↗')
+    : null;
+  const nodes = [
+    h('p', { class: 'ask-ans' }, j.final_answer || j.answer || (j.status === 'RUNNING_OR_WAITING_HITL' ? 'Agent is still running on Temporal (watching live stream for completion)…' : `Agent session (${j.status})`)),
     j.handoffs?.length ? h('div', { class: 'handoffs' }, j.handoffs.map(x => h('div', { class: 'ho' },
       h('span', { class: 'route' }, `${x.from} → ${x.to} [${x.topic}]`), x.body))) : null,
     j.delegations?.length ? h('div', { class: 'handoffs' }, j.delegations.map(d => h('div', { class: 'ho' },
       h('span', { class: 'route' }, 'delegated child agent'), d))) : null,
     j.highlights?.length ? h('ul', { class: 'ask-hi' }, j.highlights.map(x => h('li', {}, x))) : null,
     h('div', { class: 'ask-meta mono' },
-      j.agent_name ? h('span', {}, 'agent: ', h('b', {}, j.agent_name)) : null,
+      (j.agent_name || fallbackAgent) ? h('span', {}, 'agent: ', h('b', {}, j.agent_name || fallbackAgent)) : null,
       j.status ? h('span', {}, 'status: ', h('b', {}, j.status)) : null,
       j.turns != null ? h('span', {}, `turns: ${j.turns}`) : null,
       j.writes_executed != null ? h('span', {}, `writes: ${j.writes_executed}`) : null,
       j.tools_executed?.length ? h('span', {}, 'tools: [', j.tools_executed.join(', '), ']') : null,
       j.blocked_tools?.length ? h('span', { class: 'blk' }, 'blocked: [', j.blocked_tools.join(', '), ']') : null,
-      j.workflow_id ? h('span', {}, 'wf: ', j.workflow_id) : null
+      wfLink
     )
-  );
-  refresh();
+  ].filter(Boolean);
+  box.replaceChildren(...nodes);
+}
+
+function attachLiveResultStream(box, wfID, fallbackAgent) {
+  if (askStream) { askStream.close(); askStream = null; }
+  const es = new EventSource(`${API}/agent-sessions/${encodeURIComponent(wfID)}/stream`);
+  askStream = es;
+  es.addEventListener('snapshot', ev => {
+    try {
+      const b = JSON.parse(ev.data);
+      const s = b.session;
+      renderAgentBox(box, {
+        workflow_id: s.workflow_id,
+        agent_name: s.agent_name,
+        status: s.status,
+        turns: s.turns,
+        writes_executed: s.writes_executed,
+        final_answer: s.final_summary || (s.status === 'WAITING_HITL' ? 'Paused for owner approval — click Open in Agent Harness UI to approve or reject.' : `Running turn ${s.turns}…`)
+      }, fallbackAgent);
+      if (s.status === 'COMPLETED' || s.status === 'BLOCKED' || s.status === 'FAILED') {
+        es.close();
+        if (askStream === es) askStream = null;
+        refresh();
+      }
+    } catch { /* ignore */ }
+  });
+}
+
+$('ask-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = e.target;
+  const btn = f.querySelector('button[type="submit"]');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  if (askStream) { askStream.close(); askStream = null; }
+  const body = Object.fromEntries(new FormData(f));
+  const box = $('ask-result');
+  box.hidden = false;
+  box.className = 'ask-out';
+  box.replaceChildren(h('div', { class: 'hint' }, 'Company Manager coordinating agents…'));
+  try {
+    const r = await fetch(`${API}/manage`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      box.className = 'ask-out err';
+      box.replaceChildren(h('div', {}, `Blocked (HTTP ${r.status}): ${j.error || 'Forbidden'}`));
+      return;
+    }
+    renderAgentBox(box, j, 'manager');
+    if (j.status === 'RUNNING_OR_WAITING_HITL' && j.workflow_id) {
+      attachLiveResultStream(box, j.workflow_id, 'manager');
+    }
+    refresh();
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 $('inbox-form').addEventListener('submit', async e => {
@@ -615,30 +660,31 @@ $('inbox-form').addEventListener('submit', async e => {
 
 $('agent-run-form').addEventListener('submit', async e => {
   e.preventDefault();
-  const f = e.target, body = Object.fromEntries(new FormData(f));
+  const f = e.target;
+  const btn = f.querySelector('button[type="submit"]');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  const body = Object.fromEntries(new FormData(f));
   const box = $('agent-run-out');
   box.hidden = false;
   box.className = 'ask-out';
   box.replaceChildren(h('div', { class: 'hint' }, `Running durable ${body.agent} agent on Temporal…`));
-  const r = await fetch(`${API}/agents/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    box.className = 'ask-out err';
-    box.replaceChildren(h('div', {}, `Blocked (HTTP ${r.status}): ${j.error || 'Error'}`));
-    return;
+  try {
+    const r = await fetch(`${API}/agents/run`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      box.className = 'ask-out err';
+      box.replaceChildren(h('div', {}, `Blocked (HTTP ${r.status}): ${j.error || 'Error'}`));
+      return;
+    }
+    renderAgentBox(box, j, body.agent);
+    if (j.status === 'RUNNING_OR_WAITING_HITL' && j.workflow_id) {
+      attachLiveResultStream(box, j.workflow_id, body.agent);
+    }
+    refresh();
+  } finally {
+    btn.disabled = false;
   }
-  box.replaceChildren(
-    h('p', { class: 'ask-ans' }, j.final_answer || `Session ${j.workflow_id} (${j.status})`),
-    h('div', { class: 'ask-meta mono' },
-      h('span', {}, 'agent: ', h('b', {}, j.agent_name || body.agent)),
-      h('span', {}, 'status: ', h('b', {}, j.status)),
-      j.turns != null ? h('span', {}, `turns: ${j.turns}`) : null,
-      j.writes_executed != null ? h('span', {}, `writes: ${j.writes_executed}`) : null,
-      j.tools_executed?.length ? h('span', {}, `tools: [${j.tools_executed.join(', ')}]`) : null,
-      j.blocked_tools?.length ? h('span', { class: 'blk' }, `blocked: [${j.blocked_tools.join(', ')}]`) : null
-    )
-  );
-  refresh();
 });
 
 $('order-form').addEventListener('submit', async e => {

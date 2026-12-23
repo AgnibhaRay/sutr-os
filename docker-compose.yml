@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: kedon
       POSTGRES_DB: kedon
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - ./migrations:/docker-entrypoint-initdb.d:ro
       - pgdata:/var/lib/postgresql/data
@@ -17,11 +17,11 @@ services:
       retries: 30
 
   temporal:
-    image: temporalio/temporal:latest
+    image: temporalio/temporal@sha256:6a61f3ebaed5f315cec908d140fc2837d2f81ff8bacd006cbbcb9ad7285ed1fa
     command: ["server", "start-dev", "--ip", "0.0.0.0", "--ui-ip", "0.0.0.0", "--db-filename", "/data/temporal.db"]
     ports:
-      - "7233:7233"   # gRPC frontend
-      - "8233:8233"   # Temporal Web UI
+      - "127.0.0.1:7233:7233"   # gRPC frontend (loopback-only)
+      - "127.0.0.1:8233:8233"   # Temporal Web UI (loopback-only)
     volumes:
       - temporaldata:/data
     user: "0:0"
@@ -45,9 +45,11 @@ services:
       KEDON_LLM_MODEL: ${KEDON_LLM_MODEL:-gemini-2.5-flash}
       KEDON_ENCRYPTION_KEY: ${KEDON_ENCRYPTION_KEY:-}
       KEDON_API_KEY: ${KEDON_API_KEY:-}
+      KEDON_AUTH_TOKENS: ${KEDON_AUTH_TOKENS:-}
+      KEDON_REQUIRE_AUTH: ${KEDON_REQUIRE_AUTH:-false}
       KEDON_WEBHOOK_SECRET: ${KEDON_WEBHOOK_SECRET:-}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     restart: unless-stopped
 
   worker:

@@ -35,6 +35,18 @@ func DeterministicIdemKey(workflowID string, turnNo int, toolCallID string) stri
 	return "tool:" + hex.EncodeToString(sum[:16])
 }
 
+// DeterministicGoalIdemKey scopes tool idempotency across persistent entity
+// generations, sequential goals, call index, and canonical args hash so even
+// LLM providers that omit tool_call_id never collide across separate goals.
+func DeterministicGoalIdemKey(workflowID string, runGen, goalIdx, turnNo, callIdx int, toolCallID, argsHash string) string {
+	idPart := toolCallID
+	if idPart == "" {
+		idPart = fmt.Sprintf("idx%d:%s", callIdx, argsHash)
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:g%d:m%d:t%d:%s", workflowID, runGen, goalIdx, turnNo, idPart)))
+	return "tool:" + hex.EncodeToString(sum[:16])
+}
+
 // LoopDetector is a deterministic, JSON-serializable sliding window detector
 // carried inside Temporal AgentState to stop identical repeats and A->B->A->B
 // oscillation spirals.

@@ -65,25 +65,28 @@ func (e *Executor) Evaluate(ctx context.Context, in EvalInput) (policy.Verdict, 
 
 	p := domain.DefaultPolicy()
 	var dailyTokens int
+	var dailySpendPaise int64
 	if e.Store != nil && in.TenantID != "" {
 		if t, err := e.Store.GetTenant(ctx, in.TenantID); err == nil {
 			p = t.Policy
 		}
 		if u, err := e.Store.GetDailyUsage(ctx, in.TenantID); err == nil {
 			dailyTokens = u.TokensUsed
+			dailySpendPaise = u.AutoSpendPaise
 		}
 	}
 
 	preq := policy.Request{
-		TenantPolicy:    p,
-		AgentName:       in.AgentName,
-		SenderRole:      in.SenderRole,
-		TaintLevel:      in.TaintLevel,
-		Tool:            td.Meta,
-		Args:            in.Args,
-		DailyTokensUsed: dailyTokens,
-		DelegationDepth: in.DelegationDepth,
-		Ancestors:       in.Ancestors,
+		TenantPolicy:        p,
+		AgentName:           in.AgentName,
+		SenderRole:          in.SenderRole,
+		TaintLevel:          in.TaintLevel,
+		Tool:                td.Meta,
+		Args:                in.Args,
+		DailyTokensUsed:     dailyTokens,
+		DailySpendUsedPaise: dailySpendPaise,
+		DelegationDepth:     in.DelegationDepth,
+		Ancestors:           in.Ancestors,
 	}
 
 	// Enforce per-agent delegation targets from AgentSpec.
@@ -165,6 +168,11 @@ func (e *Executor) Evaluate(ctx context.Context, in EvalInput) (policy.Verdict, 
 
 		case "propose_vendor_payout":
 			preq.EstimatedSpend = int64(math.Round(floatArg(in.Args, "amount_rupees") * 100))
+			if lotCode := strArg(in.Args, "lot_code"); lotCode != "" {
+				if ls, err := e.Store.GetLotSnapshot(ctx, in.TenantID, lotCode); err == nil {
+					preq.TargetLotStatus = ls.Status
+				}
+			}
 		}
 	}
 
@@ -183,18 +191,20 @@ type ExecInput struct {
 	RiskTier       string         `json:"risk_tier"`
 	PolicyVerdict  string         `json:"policy_verdict"`
 	IdempotencyKey string         `json:"idempotency_key"`
+	TaintLevel     string         `json:"taint_level,omitempty"`
 	Args           map[string]any `json:"args"`
 	EscalationID   string         `json:"escalation_id,omitempty"`
 }
 
 // ExecOutput is serialized back into the LLM's tool observation message.
 type ExecOutput struct {
-	Status       string `json:"status"` // EXECUTED | REPLAYED | CONFLICT_STALE_STATE | CIRCUIT_OPEN | ERROR
-	Result       any    `json:"result,omitempty"`
-	Error        string `json:"error,omitempty"`
-	SummaryStub  string `json:"summary_stub"`
-	WriteMutated bool   `json:"write_mutated"`
-	SpendPaise   int64  `json:"spend_paise,omitempty"`
+	Status        string `json:"status"` // EXECUTED | REPLAYED | CONFLICT_STALE_STATE | CIRCUIT_OPEN | ERROR
+	Result        any    `json:"result,omitempty"`
+	Error         string `json:"error,omitempty"`
+	SummaryStub   string `json:"summary_stub"`
+	WriteMutated  bool   `json:"write_mutated"`
+	SpendPaise    int64  `json:"spend_paise,omitempty"`
+	TaintElevated bool   `json:"taint_elevated,omitempty"` // true when read touched UNTRUSTED_EXTERNAL data
 }
 
 // Execute claims the idempotency slot in tool_executions, checks the per-tool
@@ -255,7 +265,7 @@ func (e *Executor) Execute(ctx context.Context, in ExecInput) (ExecOutput, error
 		}
 	}
 
-	res, spendPaise, err := e.dispatch(ctx, in, idemKey)
+	res, spendPaise, taintElevated, err := e.dispatch(ctx, in, idemKey)
 	if err != nil {
 		// Optimistic concurrency conflict is NOT a crash — feed fresh state back to LLM for semantic replanning!
 		var conflict *ledger.ErrVersionConflict
@@ -296,37 +306,38 @@ func (e *Executor) Execute(ctx context.Context, in ExecInput) (ExecOutput, error
 		_, _ = e.Store.RecordDailyUsage(ctx, in.TenantID, 0, 0, 1, spendPaise)
 	}
 	return ExecOutput{
-		Status:       "EXECUTED",
-		Result:       res,
-		SummaryStub:  fmt.Sprintf("[tool %s EXECUTED at turn %d]", in.ToolName, in.TurnNo),
-		WriteMutated: td.Meta.Mutating,
-		SpendPaise:   spendPaise,
+		Status:        "EXECUTED",
+		Result:        res,
+		SummaryStub:   fmt.Sprintf("[tool %s EXECUTED at turn %d]", in.ToolName, in.TurnNo),
+		WriteMutated:  td.Meta.Mutating,
+		SpendPaise:    spendPaise,
+		TaintElevated: taintElevated,
 	}, nil
 }
 
-func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (any, int64, error) {
+func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (any, int64, bool, error) {
 	if e.Store == nil {
-		return nil, 0, errors.New("ledger store not configured")
+		return nil, 0, false, errors.New("ledger store not configured")
 	}
 	switch in.ToolName {
 	case "get_factory_snapshot":
 		snap, err := e.Store.FactorySnapshot(ctx, in.TenantID)
-		return snap, 0, err
+		return snap, 0, false, err
 
 	case "list_open_lots":
 		limit := int(floatArg(in.Args, "limit"))
 		lots, err := e.Store.ListOpenLotsWithVersion(ctx, in.TenantID, limit)
-		return lots, 0, err
+		return lots, 0, false, err
 
 	case "get_lot":
 		ls, err := e.Store.GetLotSnapshot(ctx, in.TenantID, strArg(in.Args, "lot_code"))
-		return ls, 0, err
+		return ls, 0, false, err
 
 	case "list_karigars":
 		role := strArg(in.Args, "role")
 		cands, err := e.Store.ListCandidates(ctx, in.TenantID, role)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		type enriched struct {
 			domain.KarigarCandidate
@@ -341,15 +352,15 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 			}
 			out = append(out, enriched{KarigarCandidate: c, Role: role, ReworkPct: pct})
 		}
-		return out, 0, nil
+		return out, 0, false, nil
 
 	case "get_fabric_stock":
 		stock, err := e.Store.ListStock(ctx, in.TenantID)
-		return stock, 0, err
+		return stock, 0, false, err
 
 	case "list_purchase_orders":
 		pos, err := e.Store.ListPurchaseOrders(ctx, in.TenantID, 15)
-		return pos, 0, err
+		return pos, 0, false, err
 
 	case "read_shared_context":
 		var scopes []string
@@ -361,26 +372,40 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 			}
 		}
 		entries, err := e.Store.ReadSharedContext(ctx, in.TenantID, scopes, 20)
-		return entries, 0, err
+		elevated := false
+		for _, ent := range entries {
+			if ent.TaintLevel == policy.TaintUntrustedExternal {
+				elevated = true
+				break
+			}
+		}
+		return entries, 0, elevated, err
 
 	case "read_agent_messages":
 		msgs, err := e.Store.ListAgentMessages(ctx, in.TenantID, strArg(in.Args, "thread_id"), 20)
-		return msgs, 0, err
+		return msgs, 0, false, err
 
 	case "recall_memories":
 		mems, err := e.Store.RecallMemories(ctx, in.TenantID, strArg(in.Args, "entity_type"), strArg(in.Args, "entity_id"), 8)
-		return mems, 0, err
+		elevated := false
+		for _, m := range mems {
+			if m.TaintLevel == policy.TaintUntrustedExternal {
+				elevated = true
+				break
+			}
+		}
+		return mems, 0, elevated, err
 
 	case "simulate_order_assessment":
 		t, err := e.Store.GetTenant(ctx, in.TenantID)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		qty := int(floatArg(in.Args, "quantity"))
 		pricePaise := int64(math.Round(floatArg(in.Args, "unit_price_rupees") * 100))
 		dueDays := int(floatArg(in.Args, "due_in_days"))
 		now := time.Now()
-		return domain.AssessOrder(t.Policy, qty, pricePaise, now, now.Add(t.Policy.Days(dueDays))), 0, nil
+		return domain.AssessOrder(t.Policy, qty, pricePaise, now, now.Add(t.Policy.Days(dueDays))), 0, false, nil
 
 	case "reassign_lot_cas":
 		lotCode := strArg(in.Args, "lot_code")
@@ -389,11 +414,11 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 		reason := strArg(in.Args, "reason")
 		cand, _, err := e.Store.FindKarigarByName(ctx, in.TenantID, toKarigar)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		updated, err := e.Store.ReassignLotCAS(ctx, in.TenantID, lotCode, expVer, cand.ID, cand.Name, cand.Phone, reason, idemKey)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		if e.Launcher != nil && updated.WorkflowID != "" {
 			_ = e.Launcher.SignalReassignLot(ctx, updated.WorkflowID, domain.ReassignLotRequest{
@@ -401,7 +426,7 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 				ToKarigarPhone: cand.Phone, Reason: reason,
 			})
 		}
-		return updated, 0, nil
+		return updated, 0, false, nil
 
 	case "split_lot_cas":
 		lotCode := strArg(in.Args, "lot_code")
@@ -411,32 +436,51 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 		reason := strArg(in.Args, "reason")
 		cand, _, err := e.Store.FindKarigarByName(ctx, in.TenantID, toKarigar)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		splitRes, err := e.Store.SplitLotCAS(ctx, in.TenantID, lotCode, expVer, moveUnits, cand.ID, cand.Name, cand.Phone, reason, idemKey)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		if e.Launcher != nil {
-			if t, terr := e.Store.GetTenant(ctx, in.TenantID); terr == nil {
-				if ord, oerr := e.Store.GetOrder(ctx, in.TenantID, splitRes.OrderID); oerr == nil {
-					for _, st := range t.Policy.Stages {
-						if strings.EqualFold(st.Name, splitRes.Stage) {
-							_ = e.Launcher.StartLotWorkflow(ctx, SplitLotLaunchRequest{
-								TenantID: in.TenantID, Order: ord, Stage: st, Lot: splitRes.NewLot, Policy: t.Policy,
-							})
-							break
+			// DDQ Finding #3: signal the running parent LotWorkflow FIRST so it reduces
+			// its issued target AND spawns/awaits the child LotWorkflow inside the
+			// parent order's stage tree (zero stall!). Fall back to direct start only
+			// if the parent workflow doesn't exist (e.g., seeded standalone lot).
+			signaled := false
+			if splitRes.OriginalWorkflowID != "" {
+				if serr := e.Launcher.SignalSplitLot(ctx, splitRes.OriginalWorkflowID, domain.SplitLotNotice{
+					IdempotencyKey: idemKey,
+					MoveUnits:      moveUnits,
+					NewIssued:      splitRes.OriginalNewIssued,
+					NewPiecesIn:    splitRes.OriginalPiecesIn,
+					ChildLot:       splitRes.NewLot,
+					Reason:         reason,
+				}); serr == nil {
+					signaled = true
+				}
+			}
+			if !signaled {
+				if t, terr := e.Store.GetTenant(ctx, in.TenantID); terr == nil {
+					if ord, oerr := e.Store.GetOrder(ctx, in.TenantID, splitRes.OrderID); oerr == nil {
+						for _, st := range t.Policy.Stages {
+							if strings.EqualFold(st.Name, splitRes.Stage) {
+								_ = e.Launcher.StartLotWorkflow(ctx, SplitLotLaunchRequest{
+									TenantID: in.TenantID, Order: ord, Stage: st, Lot: splitRes.NewLot, Policy: t.Policy,
+								})
+								break
+							}
 						}
 					}
 				}
 			}
 		}
-		return splitRes, 0, nil
+		return splitRes, 0, false, nil
 
 	case "raise_purchase_order":
 		t, err := e.Store.GetTenant(ctx, in.TenantID)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		sku := strArg(in.Args, "sku")
 		meters := floatArg(in.Args, "meters")
@@ -449,25 +493,26 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 		if e.Launcher != nil {
 			if err := e.Launcher.StartPurchaseWorkflow(ctx, PurchaseLaunchRequest{
 				TenantID: in.TenantID, SKU: sku, SupplierName: supplier, Meters: meters,
-				TriggeredBy: in.AgentName, ThreadID: in.ThreadID, IdempotencyKey: poKey, Policy: t.Policy,
+				TriggeredBy: in.AgentName, ThreadID: in.ThreadID, IdempotencyKey: poKey,
+				PreApproved: in.EscalationID != "", Policy: t.Policy,
 			}); err != nil {
-				return nil, 0, err
+				return nil, 0, false, err
 			}
 			return map[string]any{
 				"status": "PO_WORKFLOW_STARTED", "sku": sku, "meters": meters,
 				"supplier": supplier, "estimated_cost": domain.Rupees(costPaise), "idempotency_key": poKey,
-			}, costPaise, nil
+			}, costPaise, false, nil
 		}
 		po, err := e.Store.CreatePurchaseOrder(ctx, ledger.NewPurchaseOrder{
 			TenantID: in.TenantID, SKU: sku, SupplierName: supplier, Meters: meters,
 			CostPaise: costPaise, TriggeredBy: in.AgentName, IdempotencyKey: poKey,
 		})
-		return po, costPaise, err
+		return po, costPaise, false, err
 
 	case "create_and_start_order":
 		t, err := e.Store.GetTenant(ctx, in.TenantID)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		qty := int(floatArg(in.Args, "quantity"))
 		pricePaise := int64(math.Round(floatArg(in.Args, "unit_price_rupees") * 100))
@@ -479,7 +524,7 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 			IdempotencyKey: "agent-order:" + idemKey,
 		})
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		if e.Launcher != nil {
 			if err := e.Launcher.StartOrderWorkflow(ctx, domain.OrderInput{
@@ -487,15 +532,15 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 				ItemName: o.ItemName, FabricSKU: o.FabricSKU, Quantity: o.Quantity, UnitPricePaise: o.UnitPricePaise,
 				DueDate: o.DueDate, Policy: t.Policy,
 			}); err != nil {
-				return nil, 0, err
+				return nil, 0, false, err
 			}
 		}
-		return o, 0, nil
+		return o, 0, false, nil
 
 	case "send_whatsapp_message":
 		name, phone, kind, err := e.Store.ResolveRecipientPhone(ctx, in.TenantID, strArg(in.Args, "recipient_name"))
 		if err != nil {
-			return nil, 0, fmt.Errorf("verified recipient %q not found in tenant contacts", strArg(in.Args, "recipient_name"))
+			return nil, 0, false, fmt.Errorf("verified recipient %q not found in tenant contacts", strArg(in.Args, "recipient_name"))
 		}
 		var orderID string
 		if oc := strArg(in.Args, "order_code"); oc != "" {
@@ -505,9 +550,9 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 		}
 		body := strArg(in.Args, "body")
 		if err := e.Store.SendWhatsAppOutbox(ctx, in.TenantID, orderID, in.AgentName, name, phone, body, idemKey); err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
-		return map[string]any{"sent_to": name, "phone": phone, "recipient_kind": kind, "body": body}, 0, nil
+		return map[string]any{"sent_to": name, "phone": phone, "recipient_kind": kind, "body": body}, 0, false, nil
 
 	case "publish_shared_context_cas":
 		expVer := -1
@@ -517,11 +562,12 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 		newVer, err := e.Store.PublishContextCAS(ctx, ledger.UpsertContextInput{
 			TenantID: in.TenantID, Scope: strArg(in.Args, "scope"), Key: strArg(in.Args, "key"),
 			AuthorAgent: in.AgentName, Severity: strArg(in.Args, "severity"), Summary: strArg(in.Args, "summary"),
+			TaintLevel: in.TaintLevel,
 		}, expVer)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
-		return map[string]any{"scope": strArg(in.Args, "scope"), "key": strArg(in.Args, "key"), "version": newVer}, 0, nil
+		return map[string]any{"scope": strArg(in.Args, "scope"), "key": strArg(in.Args, "key"), "version": newVer, "taint_level": in.TaintLevel}, 0, false, nil
 
 	case "post_agent_message":
 		err := e.Store.PostAgentMessage(ctx, ledger.NewAgentMessage{
@@ -529,7 +575,7 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 			ToAgent: strArg(in.Args, "to_agent"), Topic: strArg(in.Args, "topic"),
 			Body: strArg(in.Args, "body"), DedupeKey: "agent-bus:" + idemKey,
 		})
-		return map[string]any{"posted": true, "to_agent": strArg(in.Args, "to_agent")}, 0, err
+		return map[string]any{"posted": true, "to_agent": strArg(in.Args, "to_agent")}, 0, false, err
 
 	case "remember_fact":
 		fact := strArg(in.Args, "fact")
@@ -537,22 +583,22 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 		err := e.Store.Remember(ctx, ledger.NewMemory{
 			TenantID: in.TenantID, EntityType: strArg(in.Args, "entity_type"),
 			EntityID: strArg(in.Args, "entity_id"), EntityName: strArg(in.Args, "entity_id"),
-			Fact: fact, FactHash: hex.EncodeToString(h[:8]), Confidence: 0.90,
+			Fact: fact, FactHash: hex.EncodeToString(h[:8]), Confidence: 0.90, TaintLevel: in.TaintLevel,
 		})
-		return map[string]any{"remembered": true}, 0, err
+		return map[string]any{"remembered": true, "taint_level": in.TaintLevel}, 0, false, err
 
 	case "propose_vendor_payout":
 		t, err := e.Store.GetTenant(ctx, in.TenantID)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		ls, err := e.Store.GetLotSnapshot(ctx, in.TenantID, strArg(in.Args, "lot_code"))
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		paise := int64(math.Round(floatArg(in.Args, "amount_rupees") * 100))
 		if e.Launcher == nil {
-			return nil, 0, errors.New("workflow launcher unavailable for payment workflow")
+			return nil, 0, false, errors.New("workflow launcher unavailable for payment workflow")
 		}
 		if err := e.Launcher.StartPaymentWorkflow(ctx, PaymentLaunchRequest{
 			TenantID: in.TenantID, OrderID: ls.OrderID, LotID: ls.LotID, LotCode: ls.LotCode,
@@ -560,23 +606,23 @@ func (e *Executor) dispatch(ctx context.Context, in ExecInput, idemKey string) (
 			Stage: ls.Stage, AmountPaise: paise, IdempotencyKey: "agent-pay:" + idemKey,
 			Source: "vendor_bill", Policy: t.Policy,
 		}); err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
-		return map[string]any{"payment_workflow_started": true, "lot_code": ls.LotCode, "amount": domain.Rupees(paise)}, paise, nil
+		return map[string]any{"payment_workflow_started": true, "lot_code": ls.LotCode, "amount": domain.Rupees(paise)}, paise, false, nil
 
 	case "cancel_order":
 		o, err := e.Store.GetOrderByCode(ctx, in.TenantID, strArg(in.Args, "order_code"))
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 		if e.Launcher != nil {
 			if err := e.Launcher.SignalCancelOrder(ctx, o.WorkflowID, strArg(in.Args, "reason")); err != nil {
-				return nil, 0, err
+				return nil, 0, false, err
 			}
 		}
-		return map[string]any{"cancelling": true, "order_code": o.Code}, 0, nil
+		return map[string]any{"cancelling": true, "order_code": o.Code}, 0, false, nil
 	}
-	return nil, 0, fmt.Errorf("unhandled tool %q", in.ToolName)
+	return nil, 0, false, fmt.Errorf("unhandled tool %q", in.ToolName)
 }
 
 func strArg(m map[string]any, k string) string {

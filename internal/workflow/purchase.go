@@ -20,6 +20,7 @@ type PurchaseInput struct {
 	TriggeredBy    string        `json:"triggered_by"` // manager | fabric | owner
 	ThreadID       string        `json:"thread_id"`
 	IdempotencyKey string        `json:"idempotency_key"`
+	PreApproved    bool          `json:"pre_approved,omitempty"` // true when AgentLoop Tier-2 HITL already approved
 	Policy         domain.Policy `json:"policy"`
 }
 
@@ -70,7 +71,7 @@ func PurchaseWorkflow(ctx workflow.Context, in PurchaseInput) (PurchaseResult, e
 	}
 
 	costPaise := int64(math.Round(in.Meters * float64(in.Policy.FabricCostPaisePerMeter)))
-	needsApproval := costPaise > in.Policy.AutoPayLimitPaise*2
+	needsApproval := !in.PreApproved && costPaise > in.Policy.AutoPayLimitPaise*2
 
 	st := &PurchaseState{
 		SKU:          in.SKU,

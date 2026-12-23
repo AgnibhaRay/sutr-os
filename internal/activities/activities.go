@@ -74,6 +74,21 @@ func (a *Activities) SetOrderStatus(ctx context.Context, in StatusInput) error {
 	})
 }
 
+// CancelOpenLotsInput marks still-open lots SHORT_CLOSED when their parent order cancels.
+type CancelOpenLotsInput struct {
+	TenantID string `json:"tenant_id"`
+	OrderID  string `json:"order_id"`
+	Reason   string `json:"reason"`
+}
+
+// CancelOpenLots prevents mid-production order cancellation from leaving lots stuck ISSUED.
+func (a *Activities) CancelOpenLots(ctx context.Context, in CancelOpenLotsInput) (int, error) {
+	if a.Store == nil {
+		return 0, nil
+	}
+	return a.Store.CancelOpenLots(ctx, in.TenantID, in.OrderID, in.Reason)
+}
+
 // Escalate parks a question in the owner's inbox and WhatsApps them.
 func (a *Activities) Escalate(ctx context.Context, in EscalateInput) (string, error) {
 	t, err := a.Store.GetTenant(ctx, in.TenantID)

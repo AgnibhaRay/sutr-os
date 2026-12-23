@@ -58,9 +58,10 @@ func PaymentWorkflow(ctx workflow.Context, in PaymentInput) (PaymentResult, erro
 			detail += " (UTR " + rr.BankRef + ")"
 		}
 		detail += ". Nothing paid."
+		dupKey := fmt.Sprintf("dup:%s:%s:%d", req.LotID, req.ChallanNo, req.AmountPaise)
 		err := workflow.ExecuteActivity(ctx, acts.RecordFinding, activities.FindingInput{
 			TenantID: req.TenantID, OrderID: req.OrderID, LotID: req.LotID, Agent: domain.AgentFinance,
-			Kind: domain.FindingDuplicateBill, AmountPaise: req.AmountPaise, Detail: detail, DedupeKey: "dup:" + req.IdempotencyKey,
+			Kind: domain.FindingDuplicateBill, AmountPaise: req.AmountPaise, Detail: detail, DedupeKey: dupKey,
 		}).Get(ctx, nil)
 		if err == nil && workflow.GetVersion(ctx, "payment-bus-comms", workflow.DefaultVersion, 1) >= 1 {
 			publishContext(ctx, activities.PublishContextInput{
@@ -128,17 +129,21 @@ func PaymentWorkflow(ctx workflow.Context, in PaymentInput) (PaymentResult, erro
 		}
 	}
 
+	// DDQ Finding #1: run bank transfer + MarkPaid in a disconnected context so
+	// cancelling the parent order mid-payout can NEVER orphan a settled bank
+	// transfer as PENDING in PostgreSQL.
+	discCtx, _ := workflow.NewDisconnectedContext(ctx)
 	var tr bank.TransferResult
-	if err := workflow.ExecuteActivity(withMoneyOptions(ctx, req.TenantID), acts.ExecuteTransfer, activities.TransferInput{
+	if err := workflow.ExecuteActivity(withMoneyOptions(discCtx, req.TenantID), acts.ExecuteTransfer, activities.TransferInput{
 		TenantID: req.TenantID, PaymentID: rr.PaymentID, IdempotencyKey: req.IdempotencyKey,
 		Beneficiary: req.KarigarName, AmountPaise: req.AmountPaise,
 		Narration: fmt.Sprintf("Kedon %s %s", req.LotCode, req.Stage),
-	}).Get(ctx, &tr); err != nil {
+	}).Get(discCtx, &tr); err != nil {
 		return PaymentResult{}, err
 	}
-	if err := workflow.ExecuteActivity(ctx, acts.MarkPaid, activities.MarkPaidInput{
+	if err := workflow.ExecuteActivity(withTenantPriority(withActivityDefaults(discCtx), req.TenantID, 1), acts.MarkPaid, activities.MarkPaidInput{
 		Request: req, PaymentID: rr.PaymentID, BankRef: tr.BankRef, Replayed: tr.Replayed,
-	}).Get(ctx, nil); err != nil {
+	}).Get(discCtx, nil); err != nil {
 		return PaymentResult{}, err
 	}
 	return PaymentResult{Status: PaymentPaid, PaidPaise: req.AmountPaise, BankRef: tr.BankRef, Replayed: tr.Replayed}, nil
@@ -213,6 +218,7 @@ func DispatchWorkflow(ctx workflow.Context, in DispatchInput) (DispatchResult, e
 	const maxCarrierChases = 10
 	for chase := 1; ; chase++ {
 		got := false
+		conf = domain.DeliveryConfirmation{} // fresh zero value each loop so omitempty bools never bleed across signals
 		timerCtx, cancel := workflow.WithCancel(ctx)
 		sel := workflow.NewSelector(ctx)
 		sel.AddReceive(ch, func(c workflow.ReceiveChannel, _ bool) { c.Receive(ctx, &conf); got = true })
@@ -224,6 +230,26 @@ func DispatchWorkflow(ctx workflow.Context, in DispatchInput) (DispatchResult, e
 			return DispatchResult{}, ctx.Err()
 		}
 		if got {
+			// DDQ Finding #4: unknown/unverified sender confirming delivery must be
+			// verified by the factory owner before raising a buyer invoice.
+			if conf.UnverifiedSender {
+				d, err := askOwner(ctx, in.Policy, activities.EscalateInput{
+					TenantID: in.TenantID, OrderID: in.OrderID, Agent: domain.AgentDispatch, Kind: "unverified_delivery",
+					Question: fmt.Sprintf("Unverified sender %q claimed delivery of order %s (%s, buyer phone %s): %q. Confirm delivery and raise invoice?",
+						orDash(conf.Sender), in.OrderCode, in.BuyerName, orDash(in.BuyerPhone), conf.Proof),
+					Options:   []string{domain.DecisionConfirm, domain.DecisionReject},
+					DedupeKey: "unverified-del:" + in.OrderID + ":" + conf.IdempotencyKey,
+				}, nil)
+				if err != nil {
+					return DispatchResult{}, err
+				}
+				if d.Decision != domain.DecisionConfirm {
+					note(ctx, in.TenantID, in.OrderID, domain.AgentDispatch, "delivery_rejected",
+						fmt.Sprintf("Owner rejected unverified delivery claim from %q for order %s.", orDash(conf.Sender), in.OrderCode),
+						"del-rej:"+in.OrderID+":"+conf.IdempotencyKey)
+					continue
+				}
+			}
 			break
 		}
 		if chase <= maxCarrierChases {

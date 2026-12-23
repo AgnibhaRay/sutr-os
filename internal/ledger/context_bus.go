@@ -20,6 +20,7 @@ type ContextEntry struct {
 	Summary     string          `json:"summary"`
 	Data        json.RawMessage `json:"data"`
 	Version     int             `json:"version"`
+	TaintLevel  string          `json:"taint_level"`
 	UpdatedAt   time.Time       `json:"updated_at"`
 }
 
@@ -32,6 +33,7 @@ type UpsertContextInput struct {
 	Severity    string
 	Summary     string
 	Data        any
+	TaintLevel  string
 }
 
 // PublishContext writes a structured fact onto the factory blackboard.
@@ -41,18 +43,23 @@ func (s *Store) PublishContext(ctx context.Context, in UpsertContextInput) error
 	if sev != "INFO" && sev != "WARN" && sev != "CRITICAL" {
 		sev = "INFO"
 	}
+	taint := in.TaintLevel
+	if taint != "UNTRUSTED_EXTERNAL" {
+		taint = "TRUSTED"
+	}
 	raw, _ := json.Marshal(orEmpty(in.Data))
 	_, err := s.Pool.Exec(ctx, `
-		INSERT INTO shared_context (tenant_id, scope, key, author_agent, severity, summary, data)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO shared_context (tenant_id, scope, key, author_agent, severity, summary, data, taint_level)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (tenant_id, scope, key) DO UPDATE
 		SET author_agent = EXCLUDED.author_agent,
 		    severity     = EXCLUDED.severity,
 		    summary      = EXCLUDED.summary,
 		    data         = EXCLUDED.data,
+		    taint_level  = EXCLUDED.taint_level,
 		    version      = shared_context.version + 1,
 		    updated_at   = now()`,
-		in.TenantID, in.Scope, in.Key, in.AuthorAgent, sev, in.Summary, raw)
+		in.TenantID, in.Scope, in.Key, in.AuthorAgent, sev, in.Summary, raw, taint)
 	return err
 }
 
@@ -68,13 +75,13 @@ func (s *Store) ReadSharedContext(ctx context.Context, tenantID string, scopes [
 	)
 	if len(scopes) > 0 {
 		rows, err = s.Pool.Query(ctx, `
-			SELECT id, scope, key, author_agent, severity, summary, data, version, updated_at
+			SELECT id, scope, key, author_agent, severity, summary, data, version, taint_level, updated_at
 			FROM shared_context
 			WHERE tenant_id = $1 AND scope = ANY($2)
 			ORDER BY updated_at DESC LIMIT $3`, tenantID, scopes, limit)
 	} else {
 		rows, err = s.Pool.Query(ctx, `
-			SELECT id, scope, key, author_agent, severity, summary, data, version, updated_at
+			SELECT id, scope, key, author_agent, severity, summary, data, version, taint_level, updated_at
 			FROM shared_context
 			WHERE tenant_id = $1
 			ORDER BY updated_at DESC LIMIT $2`, tenantID, limit)

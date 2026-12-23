@@ -189,7 +189,10 @@ func (s *Store) ReassignLotCAS(ctx context.Context, tenantID, lotCode string, ex
 // to a backup karigar (e.g., Imran's machine breaks: 40 stay with Imran, 60 move to Salma).
 type SplitLotResult struct {
 	OriginalLotCode    string               `json:"original_lot_code"`
+	OriginalWorkflowID string               `json:"original_workflow_id"`
 	OriginalNewVersion int                  `json:"original_new_version"`
+	OriginalNewIssued  float64              `json:"original_new_issued"`
+	OriginalPiecesIn   int                  `json:"original_pieces_in"`
 	OriginalRemaining  float64              `json:"original_remaining"`
 	NewLot             domain.LotAssignment `json:"new_lot"`
 	Stage              string               `json:"stage"`
@@ -292,12 +295,22 @@ func (s *Store) SplitLotCAS(ctx context.Context, tenantID, lotCode string, expec
 			return err
 		}
 
-		// Record append-only ISSUE movement on the newly carved split lot.
+		// DDQ Finding #3: conserve ledger balance atomically!
+		// 1. Append TRANSFER_OUT on the original lot so its issued balance drops by moveUnits.
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO material_movements (tenant_id, order_id, lot_id, karigar_id, direction, unit, quantity, source, confidence, idempotency_key)
+			VALUES ($1, $2, $3, $4, 'TRANSFER_OUT', $5, $6, 'agent_split', 1.0, $7)
+			ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`,
+			tenantID, cur.OrderID, cur.LotID, cur.KarigarID, cur.Unit, moveUnits, "split-out:"+key); err != nil {
+			return err
+		}
+		// 2. Append ISSUE on the new lot using the SAME idempotency_key ("issue:"+newLotID)
+		//    that IssueLot uses, so starting the child LotWorkflow NEVER double-issues!
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO material_movements (tenant_id, order_id, lot_id, karigar_id, direction, unit, quantity, source, confidence, idempotency_key)
 			VALUES ($1, $2, $3, $4, 'ISSUE', $5, $6, 'agent_split', 1.0, $7)
 			ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`,
-			tenantID, cur.OrderID, newLotID, toKarigarID, cur.Unit, moveUnits, "split-issue:"+key); err != nil {
+			tenantID, cur.OrderID, newLotID, toKarigarID, cur.Unit, moveUnits, "issue:"+newLotID); err != nil {
 			return err
 		}
 
@@ -327,7 +340,10 @@ func (s *Store) SplitLotCAS(ctx context.Context, tenantID, lotCode string, expec
 
 		out = SplitLotResult{
 			OriginalLotCode:    cur.LotCode,
+			OriginalWorkflowID: cur.WorkflowID,
 			OriginalNewVersion: cur.Version + 1,
+			OriginalNewIssued:  math.Max(0, issued-moveUnits),
+			OriginalPiecesIn:   keepPieces,
 			OriginalRemaining:  rem - moveUnits,
 			Stage:              cur.Stage,
 			OrderID:            cur.OrderID,
@@ -359,6 +375,10 @@ func (s *Store) PublishContextCAS(ctx context.Context, in UpsertContextInput, ex
 	}
 	raw, _ := json.Marshal(orEmpty(in.Data))
 
+	taint := in.TaintLevel
+	if taint != "UNTRUSTED_EXTERNAL" {
+		taint = "TRUSTED"
+	}
 	if expectedVersion < 0 {
 		if err := s.PublishContext(ctx, in); err != nil {
 			return 0, err
@@ -385,9 +405,9 @@ func (s *Store) PublishContextCAS(ctx context.Context, in UpsertContextInput, ex
 				}
 			}
 			_, err = tx.Exec(ctx, `
-				INSERT INTO shared_context (tenant_id, scope, key, author_agent, severity, summary, data, version)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, 1)`,
-				in.TenantID, in.Scope, in.Key, in.AuthorAgent, sev, in.Summary, raw)
+				INSERT INTO shared_context (tenant_id, scope, key, author_agent, severity, summary, data, version, taint_level)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8)`,
+				in.TenantID, in.Scope, in.Key, in.AuthorAgent, sev, in.Summary, raw, taint)
 			newVer = 1
 			return err
 		}
@@ -403,9 +423,9 @@ func (s *Store) PublishContextCAS(ctx context.Context, in UpsertContextInput, ex
 		}
 		_, err = tx.Exec(ctx, `
 			UPDATE shared_context
-			SET author_agent = $4, severity = $5, summary = $6, data = $7, version = version + 1, updated_at = now()
+			SET author_agent = $4, severity = $5, summary = $6, data = $7, taint_level = $9, version = version + 1, updated_at = now()
 			WHERE tenant_id = $1 AND scope = $2 AND key = $3 AND version = $8`,
-			in.TenantID, in.Scope, in.Key, in.AuthorAgent, sev, in.Summary, raw, expectedVersion)
+			in.TenantID, in.Scope, in.Key, in.AuthorAgent, sev, in.Summary, raw, expectedVersion, taint)
 		newVer = curVer + 1
 		return err
 	})

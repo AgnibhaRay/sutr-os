@@ -76,8 +76,19 @@ func (a *Activities) LoadAgentContext(ctx context.Context, in LoadContextInput) 
 			fmt.Fprintf(&sb, "\n<live_factory_snapshot authoritative=\"true\">\n%s\n</live_factory_snapshot>\n", string(b))
 		}
 		if shared, err := a.Store.ReadSharedContext(ctx, in.TenantID, nil, 8); err == nil && len(shared) > 0 {
-			b, _ := json.Marshal(shared)
-			fmt.Fprintf(&sb, "\n<shared_context_blackboard>\n%s\n</shared_context_blackboard>\n", string(b))
+			// DDQ Finding #5: NEVER passively inject UNTRUSTED_EXTERNAL blackboard
+			// entries into a TRUSTED session's context (prevents 2-hop taint laundering).
+			var visible []ledger.ContextEntry
+			for _, ent := range shared {
+				if in.TaintLevel == policy.TaintTrusted && ent.TaintLevel == policy.TaintUntrustedExternal {
+					continue
+				}
+				visible = append(visible, ent)
+			}
+			if len(visible) > 0 {
+				b, _ := json.Marshal(visible)
+				fmt.Fprintf(&sb, "\n<shared_context_blackboard>\n%s\n</shared_context_blackboard>\n", string(b))
+			}
 		}
 		keepFull := in.KeepFullTurns
 		if keepFull <= 0 {
@@ -224,20 +235,25 @@ func (a *Activities) ExecuteGovernedTool(ctx context.Context, in tools.ExecInput
 // RecordAgentTurnInput appends a synthetic observation (DENY_REPLAN, OWNER_REJECTED,
 // child delegation result, security block) into externalized agent_turns.
 type RecordAgentTurnInput struct {
-	TenantID    string `json:"tenant_id"`
-	WorkflowID  string `json:"workflow_id"`
-	TurnNo      int    `json:"turn_no"`
-	Role        string `json:"role"`
-	Content     string `json:"content"`
-	ToolCallID  string `json:"tool_call_id,omitempty"`
-	ToolName    string `json:"tool_name,omitempty"`
-	SummaryStub string `json:"summary_stub,omitempty"`
-	SecurityLog bool   `json:"security_log,omitempty"`
-	AgentName   string `json:"agent_name,omitempty"`
-	SenderRole  string `json:"sender_role,omitempty"`
+	TenantID       string         `json:"tenant_id"`
+	WorkflowID     string         `json:"workflow_id"`
+	TurnNo         int            `json:"turn_no"`
+	Role           string         `json:"role"`
+	Content        string         `json:"content"`
+	ToolCallID     string         `json:"tool_call_id,omitempty"`
+	ToolName       string         `json:"tool_name,omitempty"`
+	SummaryStub    string         `json:"summary_stub,omitempty"`
+	SecurityLog    bool           `json:"security_log,omitempty"`
+	AgentName      string         `json:"agent_name,omitempty"`
+	SenderRole     string         `json:"sender_role,omitempty"`
+	IdempotencyKey string         `json:"idempotency_key,omitempty"`
+	RiskTier       string         `json:"risk_tier,omitempty"`
+	PolicyVerdict  string         `json:"policy_verdict,omitempty"`
+	Args           map[string]any `json:"args,omitempty"`
 }
 
-// RecordAgentTurn appends one externalized observation row (and optional security alert).
+// RecordAgentTurn appends one externalized observation row (and optional
+// tool_executions denial receipt + security harness audit alert).
 func (a *Activities) RecordAgentTurn(ctx context.Context, in RecordAgentTurnInput) error {
 	if a.Store == nil || in.TenantID == "" {
 		return nil
@@ -253,6 +269,34 @@ func (a *Activities) RecordAgentTurn(ctx context.Context, in RecordAgentTurnInpu
 		SummaryStub: in.SummaryStub,
 	}); err != nil {
 		return err
+	}
+	// Low DDQ finding: persist policy-blocked/denied tool calls into tool_executions
+	// so compliance audits and the Agent Harness UI see every denied attempt.
+	if in.PolicyVerdict != "" && in.IdempotencyKey != "" && in.ToolName != "" {
+		tier := in.RiskTier
+		if tier == "" {
+			tier = policy.Tier3Prohibited
+		}
+		argsRaw, _ := json.Marshal(in.Args)
+		resRaw := json.RawMessage(in.Content)
+		if !json.Valid(resRaw) {
+			resRaw, _ = json.Marshal(map[string]string{"message": in.Content})
+		}
+		_, _, _ = a.Store.ClaimToolExecution(ctx, ledger.ToolExecution{
+			TenantID:       in.TenantID,
+			WorkflowID:     in.WorkflowID,
+			AgentName:      in.AgentName,
+			TurnNo:         in.TurnNo,
+			ToolCallID:     in.ToolCallID,
+			ToolName:       in.ToolName,
+			RiskTier:       tier,
+			IdempotencyKey: in.IdempotencyKey,
+			ArgsHash:       policy.CanonicalArgsHash(in.ToolName, in.Args),
+			ArgsJSON:       argsRaw,
+			PolicyVerdict:  in.PolicyVerdict,
+			Status:         "DENIED",
+			ResultJSON:     resRaw,
+		})
 	}
 	if in.SecurityLog {
 		_ = a.Store.RecordHarnessRun(ctx, ledger.HarnessRun{

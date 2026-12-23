@@ -19,6 +19,7 @@ type Memory struct {
 	Fact           string    `json:"fact"`
 	Confidence     float64   `json:"confidence"`
 	Observations   int       `json:"observations"`
+	TaintLevel     string    `json:"taint_level"`
 	LastObservedAt time.Time `json:"last_observed_at"`
 }
 
@@ -31,6 +32,7 @@ type NewMemory struct {
 	Fact       string
 	FactHash   string // optional deterministic key; defaults to hash of fact
 	Confidence float64
+	TaintLevel string
 }
 
 // Remember upserts an episodic memory. Re-observing the same fact increments
@@ -48,15 +50,20 @@ func (s *Store) Remember(ctx context.Context, m NewMemory) error {
 	if conf <= 0 || conf > 1 {
 		conf = 0.9
 	}
+	taint := m.TaintLevel
+	if taint != "UNTRUSTED_EXTERNAL" {
+		taint = "TRUSTED"
+	}
 	_, err := s.Pool.Exec(ctx, `
-		INSERT INTO agent_memories (tenant_id, entity_type, entity_id, entity_name, fact, fact_hash, confidence)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO agent_memories (tenant_id, entity_type, entity_id, entity_name, fact, fact_hash, confidence, taint_level)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (tenant_id, entity_type, entity_id, fact_hash) DO UPDATE
 		SET fact = EXCLUDED.fact,
 		    confidence = GREATEST(agent_memories.confidence, EXCLUDED.confidence),
+		    taint_level = CASE WHEN agent_memories.taint_level = 'UNTRUSTED_EXTERNAL' OR EXCLUDED.taint_level = 'UNTRUSTED_EXTERNAL' THEN 'UNTRUSTED_EXTERNAL' ELSE 'TRUSTED' END,
 		    observations = agent_memories.observations + 1,
 		    last_observed_at = now()`,
-		m.TenantID, m.EntityType, m.EntityID, m.EntityName, m.Fact, hash, conf)
+		m.TenantID, m.EntityType, m.EntityID, m.EntityName, m.Fact, hash, conf, taint)
 	return err
 }
 
@@ -72,7 +79,7 @@ func (s *Store) RecallMemories(ctx context.Context, tenantID, entityType, entity
 	)
 	if entityType != "" && entityID != "" {
 		rows, err = s.Pool.Query(ctx, `
-			SELECT id, entity_type, entity_id, entity_name, fact, confidence::float8, observations, last_observed_at
+			SELECT id, entity_type, entity_id, entity_name, fact, confidence::float8, observations, taint_level, last_observed_at
 			FROM agent_memories
 			WHERE tenant_id = $1 AND entity_type = $2
 			  AND (lower(entity_id) = lower($3) OR lower(entity_name) = lower($3))
@@ -80,7 +87,7 @@ func (s *Store) RecallMemories(ctx context.Context, tenantID, entityType, entity
 			tenantID, entityType, entityID, limit)
 	} else {
 		rows, err = s.Pool.Query(ctx, `
-			SELECT id, entity_type, entity_id, entity_name, fact, confidence::float8, observations, last_observed_at
+			SELECT id, entity_type, entity_id, entity_name, fact, confidence::float8, observations, taint_level, last_observed_at
 			FROM agent_memories
 			WHERE tenant_id = $1
 			ORDER BY last_observed_at DESC, observations DESC LIMIT $2`,

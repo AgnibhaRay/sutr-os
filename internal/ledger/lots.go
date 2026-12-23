@@ -168,24 +168,59 @@ func (s *Store) CloseLot(ctx context.Context, tenantID, lotID, karigarID, status
 
 // LotRef is what the inbox needs to route a message to the right Work-order agent.
 type LotRef struct {
-	LotID       string
-	LotCode     string
-	OrderID     string
-	Stage       string
-	KarigarID   string
-	KarigarName string
-	Status      string
-	WorkflowID  string
+	LotID        string
+	LotCode      string
+	OrderID      string
+	Stage        string
+	KarigarID    string
+	KarigarName  string
+	KarigarPhone string
+	Status       string
+	WorkflowID   string
+}
+
+// CancelOpenLots closes all still-open (ISSUED/LATE) lots for a cancelled order
+// so mid-production cancellation never leaves orphaned open lots in Postgres.
+func (s *Store) CancelOpenLots(ctx context.Context, tenantID, orderID, reason string) (int, error) {
+	var closed int
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE lots SET status = 'SHORT_CLOSED', pieces_out = COALESCE(pieces_out, 0), updated_at = now()
+			WHERE tenant_id = $1 AND order_id = $2 AND status IN ('ISSUED', 'LATE')`, tenantID, orderID)
+		if err != nil {
+			return err
+		}
+		closed = int(tag.RowsAffected())
+		if closed > 0 {
+			if err := recordEvent(ctx, tx, Event{
+				TenantID: tenantID, OrderID: orderID, Agent: domain.AgentWork, Kind: "lots_cancelled",
+				Message:   "Closed open lots on order cancellation (" + reason + ").",
+				DedupeKey: "lots-cancelled:" + orderID,
+			}); err != nil {
+				return err
+			}
+		}
+		// Mark any still-running autonomous agent sessions bound to this order as CANCELLED.
+		_, err = tx.Exec(ctx, `
+			UPDATE agent_sessions
+			SET status = 'CANCELLED', final_summary = $3, updated_at = now()
+			WHERE tenant_id = $1 AND status IN ('RUNNING', 'WAITING_HITL')
+			  AND (workflow_id LIKE '%:' || $2 || ':%'
+			       OR thread_id = COALESCE((SELECT 'order:' || order_code FROM orders WHERE id = $2::uuid), ''))`,
+			tenantID, orderID, "Order cancelled: "+reason)
+		return err
+	})
+	return closed, err
 }
 
 // FindLot resolves a lot code like "M0051".
 func (s *Store) FindLot(ctx context.Context, tenantID, code string) (LotRef, error) {
 	var r LotRef
 	err := s.Pool.QueryRow(ctx, `
-		SELECT l.id, l.lot_code, l.order_id, l.stage, l.karigar_id, k.name, l.status, l.workflow_id
+		SELECT l.id, l.lot_code, l.order_id, l.stage, l.karigar_id, k.name, k.phone, l.status, l.workflow_id
 		FROM lots l JOIN karigars k ON k.id = l.karigar_id
 		WHERE l.tenant_id = $1 AND upper(l.lot_code) = upper($2)`, tenantID, code).
-		Scan(&r.LotID, &r.LotCode, &r.OrderID, &r.Stage, &r.KarigarID, &r.KarigarName, &r.Status, &r.WorkflowID)
+		Scan(&r.LotID, &r.LotCode, &r.OrderID, &r.Stage, &r.KarigarID, &r.KarigarName, &r.KarigarPhone, &r.Status, &r.WorkflowID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -196,7 +231,7 @@ func (s *Store) FindLot(ctx context.Context, tenantID, code string) (LotRef, err
 // only succeeds if that karigar has exactly one open lot.
 func (s *Store) FindOpenLotByKarigar(ctx context.Context, tenantID, name string) (LotRef, int, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT l.id, l.lot_code, l.order_id, l.stage, l.karigar_id, k.name, l.status, l.workflow_id
+		SELECT l.id, l.lot_code, l.order_id, l.stage, l.karigar_id, k.name, k.phone, l.status, l.workflow_id
 		FROM lots l JOIN karigars k ON k.id = l.karigar_id
 		WHERE l.tenant_id = $1 AND l.status IN ('ISSUED','LATE')
 		  AND lower(k.name) LIKE lower($2) || '%'
@@ -206,7 +241,7 @@ func (s *Store) FindOpenLotByKarigar(ctx context.Context, tenantID, name string)
 	}
 	refs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (LotRef, error) {
 		var x LotRef
-		err := r.Scan(&x.LotID, &x.LotCode, &x.OrderID, &x.Stage, &x.KarigarID, &x.KarigarName, &x.Status, &x.WorkflowID)
+		err := r.Scan(&x.LotID, &x.LotCode, &x.OrderID, &x.Stage, &x.KarigarID, &x.KarigarName, &x.KarigarPhone, &x.Status, &x.WorkflowID)
 		return x, err
 	})
 	if err != nil || len(refs) == 0 {

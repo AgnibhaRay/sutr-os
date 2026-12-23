@@ -6,6 +6,7 @@ package api
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -42,26 +43,61 @@ var consoleFS embed.FS
 
 const maxRequestBodyBytes = 1 << 20 // 1 MiB DoS cap on all POST payloads
 
+// AuthPrincipal binds a Bearer token to a specific tenant (or "*" wildcard) and
+// server-enforced RBAC role so callers cannot spoof sender_role or cross tenants.
+type AuthPrincipal struct {
+	TenantID string
+	Role     string
+}
+
+type authCtxKey struct{}
+
+// ParseAuthTokens parses KEDON_AUTH_TOKENS ("tok1:tenantUUID:owner,tok2:*:manager").
+func ParseAuthTokens(raw string) map[string]AuthPrincipal {
+	out := map[string]AuthPrincipal{}
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.Split(entry, ":")
+		if len(parts) != 3 {
+			continue
+		}
+		tok, tid, role := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), strings.ToLower(strings.TrimSpace(parts[2]))
+		if tok != "" && tid != "" && role != "" {
+			out[tok] = AuthPrincipal{TenantID: tid, Role: role}
+		}
+	}
+	return out
+}
+
 // Options configures a Server eagerly (zero unsynchronized lazy-init races).
 type Options struct {
-	Store         *ledger.Store
-	Temporal      client.Client
-	TaskQueue     string
-	Harness       *harness.Engine
-	Manager       *manager.Manager
-	APIKey        string // optional: when set, enforces Authorization: Bearer <key> on /v1/
-	WebhookSecret string // optional: when set, enforces X-Hub-Signature-256 on POST /inbox
+	Store                 *ledger.Store
+	Temporal              client.Client
+	TaskQueue             string
+	Harness               *harness.Engine
+	Manager               *manager.Manager
+	APIKey                string                   // optional legacy wildcard Bearer key
+	AuthTokens            map[string]AuthPrincipal // optional tenant+role scoped Bearer tokens
+	RequireAuth           bool                     // fail closed on /v1/ if no valid Bearer token
+	AllowUnsignedWebhooks bool                     // explicit opt-in when auth is enabled without WebhookSecret
+	WebhookSecret         string                   // optional: enforces X-Hub-Signature-256 on POST /inbox
 }
 
 // Server wires HTTP to the ledger, Temporal, Harness Engine, and Company Manager.
 type Server struct {
-	Store         *ledger.Store
-	Temporal      client.Client
-	TaskQueue     string
-	Harness       *harness.Engine
-	Manager       *manager.Manager
-	APIKey        string
-	WebhookSecret string
+	Store                 *ledger.Store
+	Temporal              client.Client
+	TaskQueue             string
+	Harness               *harness.Engine
+	Manager               *manager.Manager
+	APIKey                string
+	AuthTokens            map[string]AuthPrincipal
+	RequireAuth           bool
+	AllowUnsignedWebhooks bool
+	WebhookSecret         string
 }
 
 // NewServer constructs a fully initialized, race-free HTTP Server.
@@ -83,13 +119,16 @@ func NewServer(opts Options) *Server {
 		mgr = manager.New(opts.Store, h, disp, nil)
 	}
 	return &Server{
-		Store:         opts.Store,
-		Temporal:      opts.Temporal,
-		TaskQueue:     tq,
-		Harness:       h,
-		Manager:       mgr,
-		APIKey:        opts.APIKey,
-		WebhookSecret: opts.WebhookSecret,
+		Store:                 opts.Store,
+		Temporal:              opts.Temporal,
+		TaskQueue:             tq,
+		Harness:               h,
+		Manager:               mgr,
+		APIKey:                opts.APIKey,
+		AuthTokens:            opts.AuthTokens,
+		RequireAuth:           opts.RequireAuth,
+		AllowUnsignedWebhooks: opts.AllowUnsignedWebhooks,
+		WebhookSecret:         opts.WebhookSecret,
 	}
 }
 
@@ -143,14 +182,77 @@ func (s *Server) Routes() http.Handler {
 	return logRequests(mux)
 }
 
+func (s *Server) authEnabled() bool {
+	return s.RequireAuth || s.APIKey != "" || len(s.AuthTokens) > 0
+}
+
+func (s *Server) matchToken(got string) (AuthPrincipal, bool) {
+	if got == "" {
+		return AuthPrincipal{}, false
+	}
+	for tok, p := range s.AuthTokens {
+		if subtle.ConstantTimeCompare([]byte(got), []byte(tok)) == 1 {
+			return p, true
+		}
+	}
+	if s.APIKey != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.APIKey)) == 1 {
+		return AuthPrincipal{TenantID: "*", Role: ""}, true
+	}
+	return AuthPrincipal{}, false
+}
+
+// resolveRole returns the server-bound role when authenticated with a scoped
+// token (ignoring any client-supplied sender_role so callers cannot escalate
+// privileges), falling back to bodyRole only when no token role is bound.
+func resolveRole(r *http.Request, bodyRole string) string {
+	if p, ok := r.Context().Value(authCtxKey{}).(AuthPrincipal); ok && p.Role != "" {
+		return p.Role
+	}
+	return strings.ToLower(strings.TrimSpace(bodyRole))
+}
+
+// requireStaff enforces owner/manager privileges on mutating operational routes.
+func (s *Server) requireStaff(w http.ResponseWriter, r *http.Request, bodyRole string) bool {
+	if p, ok := r.Context().Value(authCtxKey{}).(AuthPrincipal); ok && p.Role != "" {
+		if p.Role != "owner" && p.Role != "manager" {
+			writeErr(w, 403, fmt.Sprintf("role %q is not authorized for this operation", p.Role))
+			return false
+		}
+		return true
+	}
+	role := strings.ToLower(strings.TrimSpace(bodyRole))
+	if role == "" {
+		role = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Kedon-Role")))
+	}
+	if role != "" && role != "owner" && role != "manager" {
+		writeErr(w, 403, fmt.Sprintf("role %q is not authorized for this operation", role))
+		return false
+	}
+	return true
+}
+
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.APIKey != "" {
+		tenant := r.PathValue("tenant")
+		if s.Store != nil && tenant != "" && !isValidUUID(tenant) {
+			writeErr(w, 400, "invalid tenant id (expected UUID)")
+			return
+		}
+		if s.authEnabled() {
 			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(s.APIKey)) != 1 {
+			if got == r.Header.Get("Authorization") {
+				got = ""
+			}
+			p, ok := s.matchToken(got)
+			if !ok {
 				writeErr(w, 401, "unauthorized")
 				return
 			}
+			if p.TenantID != "*" && tenant != "" && !strings.EqualFold(p.TenantID, tenant) {
+				writeErr(w, 403, "cross-tenant access denied")
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), authCtxKey{}, p))
 		}
 		next(w, r)
 	}
@@ -184,6 +286,7 @@ type createOrderReq struct {
 	UnitPriceRupees float64 `json:"unit_price_rupees"`
 	DueInDays       int     `json:"due_in_days"`
 	IdempotencyKey  string  `json:"idempotency_key"`
+	SenderRole      string  `json:"sender_role"`
 }
 
 func (s *Server) createOrder(w http.ResponseWriter, r *http.Request) {
@@ -193,8 +296,12 @@ func (s *Server) createOrder(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON payload")
 		return
 	}
-	if req.BuyerName == "" || req.ItemName == "" || req.Quantity <= 0 || req.UnitPriceRupees <= 0 || req.UnitPriceRupees > 1e7 || req.DueInDays <= 0 {
-		writeErr(w, 400, "buyer_name, item_name, quantity, unit_price_rupees and due_in_days are required")
+	if !s.requireStaff(w, r, req.SenderRole) {
+		return
+	}
+	if req.BuyerName == "" || req.ItemName == "" || req.Quantity <= 0 || req.Quantity > 100_000 ||
+		req.UnitPriceRupees <= 0 || req.UnitPriceRupees > 1_000_000 || req.DueInDays <= 0 || req.DueInDays > 365 {
+		writeErr(w, 400, "buyer_name, item_name, bounded quantity (1..100000), unit_price_rupees (1..1000000), and due_in_days (1..365) are required")
 		return
 	}
 	idemKey := req.IdempotencyKey
@@ -205,6 +312,24 @@ func (s *Server) createOrder(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 404, "unknown tenant")
 		return
+	}
+	// DDQ Finding #11: reject unknown fabric_sku upfront before starting OrderWorkflow.
+	sku := strings.TrimSpace(req.FabricSKU)
+	if sku == "" {
+		sku = "cambric-ivory"
+	}
+	if stock, serr := s.Store.ListStock(ctx, t.ID); serr == nil && len(stock) > 0 {
+		found := false
+		for _, item := range stock {
+			if item.SKU == sku {
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeErr(w, 400, fmt.Sprintf("unknown fabric_sku %q for this factory", sku))
+			return
+		}
 	}
 	due := time.Now().Add(t.Policy.Days(req.DueInDays))
 	unitPaise := int64(math.Round(req.UnitPriceRupees * 100))
@@ -240,21 +365,34 @@ func (s *Server) createOrder(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) cancelOrder(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	var req struct {
+		Reason     string `json:"reason"`
+		SenderRole string `json:"sender_role"`
+	}
+	_ = decodeLimited(w, r, &req)
+	if !s.requireStaff(w, r, req.SenderRole) {
+		return
+	}
 	o, err := s.Store.GetOrder(ctx, r.PathValue("tenant"), r.PathValue("order"))
 	if err != nil {
 		writeErr(w, 404, "unknown order")
 		return
 	}
-	var req struct {
-		Reason string `json:"reason"`
+	if o.Status == domain.OrderDelivered || o.Status == domain.OrderCancelled || o.Status == domain.OrderRejected {
+		writeErr(w, 409, fmt.Sprintf("order %s is already %s", o.Code, o.Status))
+		return
 	}
-	_ = decodeLimited(w, r, &req)
 	if req.Reason == "" {
 		req.Reason = "cancelled by owner"
 	}
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := s.Temporal.SignalWorkflow(sctx, o.WorkflowID, "", workflow.SignalCancelOrder, req.Reason); err != nil {
+		var notFound *serviceerror.NotFound
+		if errors.As(err, &notFound) {
+			writeErr(w, 409, fmt.Sprintf("order %s workflow already completed", o.Code))
+			return
+		}
 		slog.Error("cancel signal failed", "order", o.Code, "err", err)
 		writeErr(w, 502, "order agent unreachable")
 		return
@@ -272,15 +410,16 @@ func (s *Server) manage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "prompt is required")
 		return
 	}
+	role := resolveRole(r, req.SenderRole)
 	// Agent-First default: route directives directly to durable AutonomousAgentWorkflow
 	// (CompanyManagerAgent) on Temporal so the LLM decides tools & delegations dynamically.
 	if s.Temporal != nil && !req.Legacy {
-		s.dispatchAutonomousAgent(w, r, r.PathValue("tenant"), domain.AgentSupervisor, req.Prompt, req.SenderRole, 55)
+		s.dispatchAutonomousAgent(w, r, r.PathValue("tenant"), domain.AgentSupervisor, req.Prompt, role, 55)
 		return
 	}
 	resp, err := s.Manager.Direct(r.Context(), manager.DirectiveRequest{
 		TenantID:   r.PathValue("tenant"),
-		SenderRole: req.SenderRole,
+		SenderRole: role,
 		Prompt:     req.Prompt,
 	})
 	if errors.Is(err, harness.ErrForbidden) {
@@ -307,7 +446,7 @@ func (s *Server) sendPersistentManagerGoal(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 400, "goal is required")
 		return
 	}
-	role := strings.ToLower(strings.TrimSpace(req.SenderRole))
+	role := resolveRole(r, req.SenderRole)
 	if role != "owner" && role != "manager" {
 		writeErr(w, 403, fmt.Sprintf("role %q cannot direct persistent manager agent", role))
 		return
@@ -384,7 +523,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "unknown agent persona (allowed: manager, ops, procurement, comms, finance)")
 		return
 	}
-	s.dispatchAutonomousAgent(w, r, r.PathValue("tenant"), agentName, req.Goal, req.SenderRole, req.WaitSeconds)
+	s.dispatchAutonomousAgent(w, r, r.PathValue("tenant"), agentName, req.Goal, resolveRole(r, req.SenderRole), req.WaitSeconds)
 }
 
 func (s *Server) dispatchAutonomousAgent(w http.ResponseWriter, r *http.Request, tenant, agentName, goal, senderRole string, waitSeconds int) {
@@ -405,7 +544,9 @@ func (s *Server) dispatchAutonomousAgent(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	wfID := fmt.Sprintf("agent:%s:%s:%d", tenant, agentName, time.Now().UnixNano())
+	// DDQ Finding #7: use cryptographic randomness instead of UnixNano so
+	// concurrent /agents/run calls never collide on coarser OS clocks (e.g. Windows).
+	wfID := fmt.Sprintf("agent:%s:%s:%s", tenant, agentName, newRandomID())
 	run, err := s.Temporal.ExecuteWorkflow(r.Context(), client.StartWorkflowOptions{
 		ID:        wfID,
 		TaskQueue: s.taskQueue(),
@@ -541,7 +682,7 @@ func (s *Server) ask(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.Harness.Ask(r.Context(), harness.AskRequest{
 		TenantID:   r.PathValue("tenant"),
-		SenderRole: req.SenderRole,
+		SenderRole: resolveRole(r, req.SenderRole),
 		Prompt:     req.Prompt,
 	})
 	if errors.Is(err, harness.ErrForbidden) {
@@ -580,10 +721,14 @@ func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {
 func (s *Server) triggerSupervisor(w http.ResponseWriter, r *http.Request) {
 	tenant := r.PathValue("tenant")
 	var req struct {
-		Kind string `json:"kind"`
+		Kind       string `json:"kind"`
+		SenderRole string `json:"sender_role"`
 	}
 	if err := decodeLimited(w, r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON payload")
+		return
+	}
+	if !s.requireStaff(w, r, req.SenderRole) {
 		return
 	}
 	if !slices.Contains([]string{"standup", "stock_audit", "quality_audit", "invoice_chase"}, req.Kind) {
@@ -628,11 +773,15 @@ func (s *Server) listStock(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) restock(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Meters float64 `json:"meters"`
-		Key    string  `json:"idempotency_key"`
+		Meters     float64 `json:"meters"`
+		Key        string  `json:"idempotency_key"`
+		SenderRole string  `json:"sender_role"`
 	}
 	if err := decodeLimited(w, r, &req); err != nil || req.Meters <= 0 || req.Meters > 1e6 {
 		writeErr(w, 400, "meters > 0 required")
+		return
+	}
+	if !s.requireStaff(w, r, req.SenderRole) {
 		return
 	}
 	if req.Key == "" {
@@ -678,15 +827,37 @@ type inboxReq struct {
 func (s *Server) inbox(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	tenant := r.PathValue("tenant")
+	if s.Store != nil && tenant != "" && !isValidUUID(tenant) {
+		writeErr(w, 400, "invalid tenant id (expected UUID)")
+		return
+	}
 
 	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
 	if err != nil {
 		writeErr(w, 413, "request payload too large")
 		return
 	}
-	if s.WebhookSecret != "" && !verifyHMAC256(rawBody, r.Header.Get("X-Hub-Signature-256"), s.WebhookSecret) {
-		writeErr(w, 401, "invalid webhook signature")
-		return
+	if s.WebhookSecret != "" {
+		if !verifyHMAC256(rawBody, r.Header.Get("X-Hub-Signature-256"), s.WebhookSecret) {
+			writeErr(w, 401, "invalid webhook signature")
+			return
+		}
+	} else if s.authEnabled() && !s.AllowUnsignedWebhooks {
+		// DDQ Finding #6: when API auth is enabled without a webhook secret, do not
+		// leave /inbox open to anonymous callers — require a valid Bearer token.
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if got == r.Header.Get("Authorization") {
+			got = ""
+		}
+		p, ok := s.matchToken(got)
+		if !ok {
+			writeErr(w, 401, "webhook signature or Bearer token required")
+			return
+		}
+		if p.TenantID != "*" && tenant != "" && !strings.EqualFold(p.TenantID, tenant) {
+			writeErr(w, 403, "cross-tenant access denied")
+			return
+		}
 	}
 
 	var req inboxReq
@@ -740,6 +911,7 @@ func (s *Server) listEscalations(w http.ResponseWriter, r *http.Request) {
 type resolveReq struct {
 	Decision   string            `json:"decision"`
 	Note       string            `json:"note"`
+	SenderRole string            `json:"sender_role"`
 	Correction *domain.LotReturn `json:"correction,omitempty"`
 }
 
@@ -752,6 +924,9 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request) {
 	var req resolveReq
 	if err := decodeLimited(w, r, &req); err != nil {
 		writeErr(w, 400, "invalid JSON payload")
+		return
+	}
+	if !s.requireStaff(w, r, req.SenderRole) {
 		return
 	}
 	if req.Correction != nil && (req.Correction.ReturnedUnits < 0 || req.Correction.RejectedUnits < 0 || req.Correction.ReturnedUnits > 1e6 || req.Correction.RejectedUnits > 1e6) {
@@ -825,11 +1000,38 @@ func verifyHMAC256(body []byte, sigHeader, secret string) bool {
 	return hmac.Equal([]byte(sigHeader), []byte(expected))
 }
 
+func newRandomID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func isValidUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range s {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func setHTMLSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

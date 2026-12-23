@@ -14,6 +14,7 @@ type WorkflowLauncher interface {
 	StartOrderWorkflow(ctx context.Context, in domain.OrderInput) error
 	StartPurchaseWorkflow(ctx context.Context, req PurchaseLaunchRequest) error
 	StartLotWorkflow(ctx context.Context, req SplitLotLaunchRequest) error
+	SignalSplitLot(ctx context.Context, parentWorkflowID string, notice domain.SplitLotNotice) error
 	SignalReassignLot(ctx context.Context, workflowID string, req domain.ReassignLotRequest) error
 	StartPaymentWorkflow(ctx context.Context, req PaymentLaunchRequest) error
 	SignalCancelOrder(ctx context.Context, workflowID, reason string) error
@@ -28,6 +29,7 @@ type PurchaseLaunchRequest struct {
 	TriggeredBy    string        `json:"triggered_by"`
 	ThreadID       string        `json:"thread_id"`
 	IdempotencyKey string        `json:"idempotency_key"`
+	PreApproved    bool          `json:"pre_approved,omitempty"`
 	Policy         domain.Policy `json:"policy"`
 }
 

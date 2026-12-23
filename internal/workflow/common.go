@@ -38,6 +38,7 @@ const (
 	SignalDelivery      = "delivery-confirmed"
 	SignalCancelOrder   = "cancel-order"
 	SignalReassignLot   = "reassign-lot"
+	SignalSplitLot      = "split-lot"
 	SignalPOReceived    = "po-received"
 	SignalAgentGoal     = "agent-goal"
 

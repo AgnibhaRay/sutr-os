@@ -10,23 +10,26 @@ import (
 
 // Config is shared by the worker, API and simulator.
 type Config struct {
-	DatabaseURL        string
-	TemporalAddress    string
-	Namespace          string
-	TaskQueue          string
-	TaskQueueLLM       string
-	HTTPAddr           string
-	ChaosCrash         bool
-	BootstrapSchedules bool
-	EncryptionKey      string
-	WebhookSecret      string
-	APIKey             string
-	LLMBaseURL         string
-	LLMAPIKey          string
-	LLMModel           string
-	LLMRateLimit       float64
-	WorkerMaxActivity  int
-	WorkerMaxWorkflow  int
+	DatabaseURL           string
+	TemporalAddress       string
+	Namespace             string
+	TaskQueue             string
+	TaskQueueLLM          string
+	HTTPAddr              string
+	ChaosCrash            bool
+	BootstrapSchedules    bool
+	EncryptionKey         string
+	WebhookSecret         string
+	APIKey                string
+	AuthTokens            string // optional: comma-separated token:tenantID:role entries (server-bound RBAC + tenant scoping)
+	RequireAuth           bool   // fail closed when no APIKey/AuthTokens configured
+	AllowUnsignedWebhooks bool   // opt-in override when API auth is enabled without WebhookSecret
+	LLMBaseURL            string
+	LLMAPIKey             string
+	LLMModel              string
+	LLMRateLimit          float64
+	WorkerMaxActivity     int
+	WorkerMaxWorkflow     int
 }
 
 // Load reads env vars with local-dev defaults matching docker-compose.yml.
@@ -36,23 +39,26 @@ func Load() Config {
 	cpus := max(runtime.GOMAXPROCS(0), 2)
 	llmKey, llmBase, llmModel := resolveLLMConfig()
 	return Config{
-		DatabaseURL:        env("DATABASE_URL", "postgres://kedon:kedon@127.0.0.1:5433/kedon?sslmode=disable"),
-		TemporalAddress:    env("TEMPORAL_ADDRESS", "127.0.0.1:7233"),
-		Namespace:          env("TEMPORAL_NAMESPACE", "default"),
-		TaskQueue:          env("TEMPORAL_TASK_QUEUE", "kedon-fleet"),
-		TaskQueueLLM:       env("TEMPORAL_LLM_TASK_QUEUE", "kedon-llm"),
-		HTTPAddr:           env("HTTP_ADDR", ":8080"),
-		ChaosCrash:         truthy(os.Getenv("KEDON_CHAOS_CRASH_AFTER_TRANSFER")),
-		BootstrapSchedules: envBool("KEDON_BOOTSTRAP_SCHEDULES", true),
-		EncryptionKey:      os.Getenv("KEDON_ENCRYPTION_KEY"),
-		WebhookSecret:      os.Getenv("KEDON_WEBHOOK_SECRET"),
-		APIKey:             os.Getenv("KEDON_API_KEY"),
-		LLMBaseURL:         llmBase,
-		LLMAPIKey:          llmKey,
-		LLMModel:           llmModel,
-		LLMRateLimit:       envFloat("LLM_ACTIVITIES_PER_SECOND", 10),
-		WorkerMaxActivity:  envInt("WORKER_MAX_CONCURRENT_ACTIVITIES", cpus*32),
-		WorkerMaxWorkflow:  envInt("WORKER_MAX_CONCURRENT_WORKFLOWS", cpus*64),
+		DatabaseURL:           env("DATABASE_URL", "postgres://kedon:kedon@127.0.0.1:5433/kedon?sslmode=disable"),
+		TemporalAddress:       env("TEMPORAL_ADDRESS", "127.0.0.1:7233"),
+		Namespace:             env("TEMPORAL_NAMESPACE", "default"),
+		TaskQueue:             env("TEMPORAL_TASK_QUEUE", "kedon-fleet"),
+		TaskQueueLLM:          env("TEMPORAL_LLM_TASK_QUEUE", "kedon-llm"),
+		HTTPAddr:              env("HTTP_ADDR", ":8080"),
+		ChaosCrash:            truthy(os.Getenv("KEDON_CHAOS_CRASH_AFTER_TRANSFER")),
+		BootstrapSchedules:    envBool("KEDON_BOOTSTRAP_SCHEDULES", true),
+		EncryptionKey:         os.Getenv("KEDON_ENCRYPTION_KEY"),
+		WebhookSecret:         os.Getenv("KEDON_WEBHOOK_SECRET"),
+		APIKey:                os.Getenv("KEDON_API_KEY"),
+		AuthTokens:            os.Getenv("KEDON_AUTH_TOKENS"),
+		RequireAuth:           truthy(os.Getenv("KEDON_REQUIRE_AUTH")),
+		AllowUnsignedWebhooks: truthy(os.Getenv("KEDON_ALLOW_UNSIGNED_WEBHOOKS")),
+		LLMBaseURL:            llmBase,
+		LLMAPIKey:             llmKey,
+		LLMModel:              llmModel,
+		LLMRateLimit:          envFloat("LLM_ACTIVITIES_PER_SECOND", 10),
+		WorkerMaxActivity:     envInt("WORKER_MAX_CONCURRENT_ACTIVITIES", cpus*32),
+		WorkerMaxWorkflow:     envInt("WORKER_MAX_CONCURRENT_WORKFLOWS", cpus*64),
 	}
 }
 

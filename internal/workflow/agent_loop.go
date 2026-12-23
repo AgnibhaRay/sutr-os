@@ -174,7 +174,10 @@ func AutonomousAgentWorkflow(ctx workflow.Context, in AgentMissionInput) (AgentM
 				ev.SenderRole = in.SenderRole
 			}
 
-			res, err := runAutonomousMission(ctx, wfID, in, ev, rollingSummary, &loopDet, st)
+			// DDQ Finding #8: scope LoopDetector per goal so a persistent entity
+			// workflow never trips the loop breaker across separate unrelated goals.
+			goalLoopDet := policy.LoopDetector{WindowSize: loopDet.WindowSize}
+			res, err := runAutonomousMission(ctx, wfID, in, ev, goalsDone, rollingSummary, &goalLoopDet, st)
 			if err != nil {
 				return AgentMissionResult{}, err
 			}
@@ -252,6 +255,7 @@ func runAutonomousMission(
 	wfID string,
 	in AgentMissionInput,
 	ev AgentGoalEvent,
+	goalIdx int,
 	rollingSummary string,
 	loopDet *policy.LoopDetector,
 	st *AgentLiveState,
@@ -368,8 +372,10 @@ func runAutonomousMission(
 				continue
 			}
 
-			idemKey := policy.DeterministicIdemKey(wfID, turn, tc.ID)
 			fp := policy.CanonicalArgsHash(tc.Name, tc.Args)
+			// DDQ Finding #12: scope idempotency key across RunGeneration, goalIdx,
+			// call index, and canonical args hash so omitted tool_call_ids never collide.
+			idemKey := policy.DeterministicGoalIdemKey(wfID, in.RunGeneration, goalIdx, turn, idx, tc.ID, fp)
 
 			// 3a. Loop Detector (identical repeats & A->B->A->B oscillation).
 			_, loopAct := loopDet.Observe(fp)
@@ -410,7 +416,7 @@ func runAutonomousMission(
 				})
 				obs := string(raw)
 				messages = append(messages, agent.Message{Role: "tool", ToolCallID: tc.ID, ToolName: tc.Name, Content: obs})
-				_ = recordObs(ctx, in.TenantID, wfID, turn, tc.ID, tc.Name, obs, fmt.Sprintf("[BLOCKED %s: %s]", tc.Name, verdict.ErrorCode), true, in.AgentName, ev.SenderRole)
+				_ = recordObsDenial(ctx, in.TenantID, wfID, turn, tc.ID, tc.Name, obs, fmt.Sprintf("[BLOCKED %s: %s]", tc.Name, verdict.ErrorCode), true, in.AgentName, ev.SenderRole, idemKey, verdict.EffectiveTier, verdict.Decision, tc.Args)
 				st.add(ctx, in.AgentName, "BLOCKED %s (%s)", tc.Name, verdict.ErrorCode)
 				finalStatus = "BLOCKED"
 				finalAnswer = fmt.Sprintf("Blocked %s: %s", tc.Name, verdict.Message)
@@ -429,7 +435,7 @@ func runAutonomousMission(
 				})
 				obs := string(raw)
 				messages = append(messages, agent.Message{Role: "tool", ToolCallID: tc.ID, ToolName: tc.Name, Content: obs})
-				_ = recordObs(ctx, in.TenantID, wfID, turn, tc.ID, tc.Name, obs, fmt.Sprintf("[DENY_REPLAN %s: %s]", tc.Name, verdict.ErrorCode), false, in.AgentName, ev.SenderRole)
+				_ = recordObsDenial(ctx, in.TenantID, wfID, turn, tc.ID, tc.Name, obs, fmt.Sprintf("[DENY_REPLAN %s: %s]", tc.Name, verdict.ErrorCode), false, in.AgentName, ev.SenderRole, idemKey, verdict.EffectiveTier, verdict.Decision, tc.Args)
 				st.add(ctx, in.AgentName, "Policy self-correction on %s (%s)", tc.Name, verdict.ErrorCode)
 				if consecutiveDenials >= autonomy.MaxConsecutiveDenials {
 					finalStatus = "BLOCKED"
@@ -487,9 +493,13 @@ func runAutonomousMission(
 					TenantID: in.TenantID, WorkflowID: wfID, ThreadID: ev.ThreadID,
 					AgentName: in.AgentName, TurnNo: turn, ToolCallID: tc.ID, ToolName: tc.Name,
 					RiskTier: verdict.EffectiveTier, PolicyVerdict: verdict.Decision,
-					IdempotencyKey: idemKey, Args: tc.Args, EscalationID: dec.EscalationID,
+					IdempotencyKey: idemKey, TaintLevel: ev.TaintLevel, Args: tc.Args, EscalationID: dec.EscalationID,
 				}).Get(ctx, &execOut); err != nil {
 					return AgentMissionResult{}, err
+				}
+				if execOut.TaintElevated && ev.TaintLevel != policy.TaintUntrustedExternal {
+					ev.TaintLevel = policy.TaintUntrustedExternal
+					st.add(ctx, in.AgentName, "CaMeL taint elevated to UNTRUSTED_EXTERNAL after reading untrusted data")
 				}
 				if execOut.WriteMutated {
 					writesExecuted++
@@ -577,9 +587,13 @@ func runAutonomousMission(
 						TenantID: in.TenantID, WorkflowID: wfID, ThreadID: ev.ThreadID,
 						AgentName: in.AgentName, TurnNo: turn, ToolCallID: tc.ID, ToolName: tc.Name,
 						RiskTier: verdict.EffectiveTier, PolicyVerdict: verdict.Decision,
-						IdempotencyKey: idemKey, Args: tc.Args,
+						IdempotencyKey: idemKey, TaintLevel: ev.TaintLevel, Args: tc.Args,
 					}).Get(ctx, &execOut); err != nil {
 						return AgentMissionResult{}, err
+					}
+					if execOut.TaintElevated && ev.TaintLevel != policy.TaintUntrustedExternal {
+						ev.TaintLevel = policy.TaintUntrustedExternal
+						st.add(ctx, in.AgentName, "CaMeL taint elevated to UNTRUSTED_EXTERNAL after reading untrusted data")
 					}
 					if execOut.WriteMutated {
 						writesExecuted++
@@ -660,6 +674,15 @@ func recordObs(ctx workflow.Context, tenantID, wfID string, turn int, tcID, tool
 		TenantID: tenantID, WorkflowID: wfID, TurnNo: turn, Role: "tool",
 		Content: content, ToolCallID: tcID, ToolName: toolName, SummaryStub: stub,
 		SecurityLog: sec, AgentName: agentName, SenderRole: role,
+	}).Get(ctx, nil)
+}
+
+func recordObsDenial(ctx workflow.Context, tenantID, wfID string, turn int, tcID, toolName, content, stub string, sec bool, agentName, role, idemKey, riskTier, verdict string, args map[string]any) error {
+	return workflow.ExecuteActivity(ctx, acts.RecordAgentTurn, activities.RecordAgentTurnInput{
+		TenantID: tenantID, WorkflowID: wfID, TurnNo: turn, Role: "tool",
+		Content: content, ToolCallID: tcID, ToolName: toolName, SummaryStub: stub,
+		SecurityLog: sec, AgentName: agentName, SenderRole: role,
+		IdempotencyKey: idemKey, RiskTier: riskTier, PolicyVerdict: verdict, Args: args,
 	}).Get(ctx, nil)
 }
 

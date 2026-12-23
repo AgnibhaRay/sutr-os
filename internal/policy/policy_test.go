@@ -177,3 +177,47 @@ func TestLoopDetectorAndCircuitBreaker(t *testing.T) {
 		t.Fatalf("expected CLOSED after success, got ok=%v state=%s", ok, st)
 	}
 }
+
+func TestDDQ9_DailyAutoSpendCapPromotesToHITL(t *testing.T) {
+	eng := Engine{}
+	p := domain.DefaultPolicy()
+	p.Autonomy.MaxAutoPOPaise = 50_000_00
+	p.Autonomy.DailyAutoSpendLimitPaise = 100_000_00 // ₹1,00,000 daily ceiling
+
+	poTool := ToolMeta{
+		Name: "raise_purchase_order", DefaultTier: Tier1AutoWrite,
+		AllowedAgents: []string{"procurement"}, AllowedRoles: []string{"owner", "system"},
+		Mutating: true, SensitiveSink: true, RequiredFields: []string{"sku", "meters", "reason"},
+	}
+
+	// Each PO is ₹30,000 (< ₹50,000 per-PO cap), but ₹90,000 already spent today -> ₹1,20,000 exceeds daily cap!
+	v := eng.Evaluate(Request{
+		TenantPolicy: p, AgentName: "procurement", SenderRole: "owner", TaintLevel: TaintTrusted,
+		Tool: poTool, Args: map[string]any{"sku": "cambric-ivory", "meters": 250.0, "reason": "restock"},
+		DailySpendUsedPaise: 90_000_00,
+		EstimatedSpend:      30_000_00,
+	})
+	if v.Decision != VerdictNeedApproval || v.ErrorCode != "DAILY_SPEND_CAP_EXCEEDED" {
+		t.Fatalf("expected NEED_APPROVAL(DAILY_SPEND_CAP_EXCEEDED), got %+v", v)
+	}
+}
+
+func TestDDQ10_PrematureVendorPayoutOnOpenLotDenied(t *testing.T) {
+	eng := Engine{}
+	p := domain.DefaultPolicy()
+	payTool := ToolMeta{
+		Name: "propose_vendor_payout", DefaultTier: Tier1AutoWrite,
+		AllowedAgents: []string{"finance"}, AllowedRoles: []string{"owner", "system"},
+		Mutating: true, SensitiveSink: true, RequiredFields: []string{"lot_code", "amount_rupees", "reason"},
+	}
+
+	v := eng.Evaluate(Request{
+		TenantPolicy: p, AgentName: "finance", SenderRole: "owner", TaintLevel: TaintTrusted,
+		Tool: payTool, Args: map[string]any{"lot_code": "M0051", "amount_rupees": 20000.0, "reason": "early bill"},
+		TargetLotStatus: domain.LotIssued,
+		EstimatedSpend:  20_000_00,
+	})
+	if v.Decision != VerdictDenyReplan || v.ErrorCode != "LOT_NOT_CLOSED" {
+		t.Fatalf("expected DENY_REPLAN(LOT_NOT_CLOSED) for premature payout on open lot, got %+v", v)
+	}
+}

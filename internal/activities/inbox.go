@@ -85,6 +85,13 @@ func (a *Activities) resolve(ctx context.Context, in ResolveInput, e llm.Extract
 				return Route{Action: RouteNote, OrderID: lot.OrderID, Reason: "lot " + lot.LotCode + " is already closed"}, nil
 			}
 			c := minF(e.Overall, conf)
+			// DDQ Finding #4: verify inbound sender matches the assigned karigar
+			// (by normalized phone digits or registered name); unknown senders
+			// MUST pass owner confirmation before closing lots or releasing payouts.
+			if !senderMatches(in.Sender, lot.KarigarName, lot.KarigarPhone) {
+				c = minF(c, 0.40)
+				why = fmt.Sprintf("%s; unverified sender %q does not match assigned karigar %s (%s)", why, in.Sender, lot.KarigarName, lot.KarigarPhone)
+			}
 			return Route{Action: RouteLotReturn, WorkflowID: lot.WorkflowID, OrderID: lot.OrderID, Reason: why,
 				Return: &domain.LotReturn{IdempotencyKey: "msg:" + in.ExternalID, LotCode: lot.LotCode, ChallanNo: e.ChallanNo,
 					ReturnedUnits: e.ReturnedUnits, RejectedUnits: e.RejectedUnits, Source: "whatsapp_text",
@@ -120,8 +127,22 @@ func (a *Activities) resolve(ctx context.Context, in ResolveInput, e llm.Extract
 		if recv == "" {
 			recv = in.Sender
 		}
-		return Route{Action: RouteDelivery, WorkflowID: "dispatch:" + o.ID, OrderID: o.ID, Reason: "matched order " + o.Code,
-			Delivery: &domain.DeliveryConfirmation{IdempotencyKey: "msg:" + in.ExternalID, ReceivedBy: recv, Proof: in.Text}}, nil
+		// DDQ Finding #4: verify delivery confirmation comes from the buyer on record
+		// (or registered carrier/buyer phone); unverified senders trigger owner review
+		// in DispatchWorkflow before raising the buyer invoice.
+		unverified := !senderMatches(in.Sender, o.BuyerName, o.BuyerPhone)
+		reason := "matched order " + o.Code
+		if unverified {
+			reason += fmt.Sprintf(" (unverified sender %q != buyer %s/%s; owner confirmation required)", in.Sender, o.BuyerName, o.BuyerPhone)
+		}
+		return Route{Action: RouteDelivery, WorkflowID: "dispatch:" + o.ID, OrderID: o.ID, Reason: reason,
+			Delivery: &domain.DeliveryConfirmation{
+				IdempotencyKey:   "msg:" + in.ExternalID,
+				ReceivedBy:       recv,
+				Proof:            in.Text,
+				Sender:           in.Sender,
+				UnverifiedSender: unverified,
+			}}, nil
 
 	case llm.IntentIssueReport, llm.IntentETAUpdate:
 		return Route{
@@ -165,6 +186,42 @@ func (a *Activities) findLot(ctx context.Context, tenantID string, e llm.Extract
 	default:
 		return &lot, 0.4, fmt.Sprintf("%s has %d open lots; guessed %s", lot.KarigarName, n, lot.LotCode), nil
 	}
+}
+
+// senderMatches verifies an inbound WhatsApp sender against the registered
+// counterparty (karigar or buyer). Phone-like senders (containing >=7 digits)
+// must match the registered phone's normalized digits; name-like senders must
+// match the registered counterparty name. Empty/"unknown" senders never match.
+func senderMatches(sender, expectedName, expectedPhone string) bool {
+	s := strings.TrimSpace(sender)
+	if s == "" || strings.EqualFold(s, "unknown") {
+		return false
+	}
+	sDigits := phoneDigits(s)
+	if len(sDigits) >= 7 {
+		eDigits := phoneDigits(expectedPhone)
+		if len(eDigits) < 7 {
+			return false
+		}
+		if len(sDigits) > 10 {
+			sDigits = sDigits[len(sDigits)-10:]
+		}
+		if len(eDigits) > 10 {
+			eDigits = eDigits[len(eDigits)-10:]
+		}
+		return sDigits == eDigits
+	}
+	return expectedName != "" && nameMatches(expectedName, s)
+}
+
+func phoneDigits(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // nameMatches is true if any word of the spoken name appears in the ledger name.

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -92,7 +93,10 @@ func EnsureFactoryAutonomousLoops(ctx context.Context, c client.Client, taskQueu
 		})
 		if err != nil {
 			var alreadyExists *serviceerror.AlreadyExists
-			if !errors.As(err, &alreadyExists) {
+			var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
+			msg := strings.ToLower(err.Error())
+			if !errors.As(err, &alreadyExists) && !errors.As(err, &alreadyStarted) &&
+				!strings.Contains(msg, "already exists") && !strings.Contains(msg, "already running") {
 				return fmt.Errorf("create schedule %s: %w", id, err)
 			}
 		}

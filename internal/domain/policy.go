@@ -57,16 +57,17 @@ type Policy struct {
 
 // AutonomyConfig bounds probabilistic agent loops per factory tenant.
 type AutonomyConfig struct {
-	DailyTokenBudget      int               `json:"daily_token_budget,omitempty"`
-	MaxTurnsPerMission    int               `json:"max_turns_per_mission,omitempty"`
-	MaxDelegationDepth    int               `json:"max_delegation_depth,omitempty"`
-	MaxConsecutiveDenials int               `json:"max_consecutive_denials,omitempty"`
-	MaxAutoReworkPct      float64           `json:"max_auto_rework_pct,omitempty"`
-	MaxAutoPOPaise        int64             `json:"max_auto_po_paise,omitempty"`
-	AutoReassignEnabled   *bool             `json:"auto_reassign_enabled,omitempty"`
-	AutoNegotiateEnabled  *bool             `json:"auto_negotiate_enabled,omitempty"`
-	DisabledTools         []string          `json:"disabled_tools,omitempty"`
-	ToolTierOverrides     map[string]string `json:"tool_tier_overrides,omitempty"`
+	DailyTokenBudget         int               `json:"daily_token_budget,omitempty"`
+	DailyAutoSpendLimitPaise int64             `json:"daily_auto_spend_limit_paise,omitempty"`
+	MaxTurnsPerMission       int               `json:"max_turns_per_mission,omitempty"`
+	MaxDelegationDepth       int               `json:"max_delegation_depth,omitempty"`
+	MaxConsecutiveDenials    int               `json:"max_consecutive_denials,omitempty"`
+	MaxAutoReworkPct         float64           `json:"max_auto_rework_pct,omitempty"`
+	MaxAutoPOPaise           int64             `json:"max_auto_po_paise,omitempty"`
+	AutoReassignEnabled      *bool             `json:"auto_reassign_enabled,omitempty"`
+	AutoNegotiateEnabled     *bool             `json:"auto_negotiate_enabled,omitempty"`
+	DisabledTools            []string          `json:"disabled_tools,omitempty"`
+	ToolTierOverrides        map[string]string `json:"tool_tier_overrides,omitempty"`
 }
 
 // EffectiveAutonomy resolves tenant autonomy settings with safe production defaults.
@@ -93,6 +94,9 @@ func (p Policy) EffectiveAutonomy() AutonomyConfig {
 			limit = 25_000_00
 		}
 		a.MaxAutoPOPaise = limit * 2
+	}
+	if a.DailyAutoSpendLimitPaise <= 0 {
+		a.DailyAutoSpendLimitPaise = max(int64(100_000_00), a.MaxAutoPOPaise*2)
 	}
 	if a.AutoReassignEnabled == nil {
 		t := true

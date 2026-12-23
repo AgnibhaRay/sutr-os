@@ -54,23 +54,24 @@ type ToolMeta struct {
 
 // Request carries everything the deterministic Policy Engine needs to judge a tool call.
 type Request struct {
-	TenantPolicy      domain.Policy
-	AgentName         string
-	SenderRole        string
-	TaintLevel        string
-	Tool              ToolMeta
-	Args              map[string]any
-	DailyTokensUsed   int
-	DelegationDepth   int
-	Ancestors         []string
-	TargetAgent       string
-	TargetLotStatus   string
-	StageRequiredRole string
-	TargetKarigarRole string
-	TargetKarigarName string
-	ReworkPct         float64
-	EstimatedSpend    int64
-	OrderAssessment   *domain.Assessment
+	TenantPolicy        domain.Policy
+	AgentName           string
+	SenderRole          string
+	TaintLevel          string
+	Tool                ToolMeta
+	Args                map[string]any
+	DailyTokensUsed     int
+	DailySpendUsedPaise int64
+	DelegationDepth     int
+	Ancestors           []string
+	TargetAgent         string
+	TargetLotStatus     string
+	StageRequiredRole   string
+	TargetKarigarRole   string
+	TargetKarigarName   string
+	ReworkPct           float64
+	EstimatedSpend      int64
+	OrderAssessment     *domain.Assessment
 }
 
 // Verdict is the structured decision returned by Engine.Evaluate.
@@ -251,6 +252,24 @@ func (Engine) Evaluate(req Request) Verdict {
 		}
 
 	case "raise_purchase_order":
+		if autonomy.DailyAutoSpendLimitPaise > 0 && req.DailySpendUsedPaise+req.EstimatedSpend > autonomy.DailyAutoSpendLimitPaise {
+			return Verdict{
+				Decision:      VerdictNeedApproval,
+				EffectiveTier: Tier2HITL,
+				ErrorCode:     "DAILY_SPEND_CAP_EXCEEDED",
+				Message: fmt.Sprintf("PO (%s) would push daily autonomous spend to %s, exceeding factory daily cap of %s.",
+					domain.Rupees(req.EstimatedSpend), domain.Rupees(req.DailySpendUsedPaise+req.EstimatedSpend), domain.Rupees(autonomy.DailyAutoSpendLimitPaise)),
+				Constraints: map[string]any{
+					"daily_spend_used_paise":       req.DailySpendUsedPaise,
+					"estimated_spend_paise":        req.EstimatedSpend,
+					"daily_auto_spend_limit_paise": autonomy.DailyAutoSpendLimitPaise,
+				},
+				ApprovalQuestion: fmt.Sprintf("Approve fabric PO for %v m of %v (%s)? Daily autonomous spend would reach %s (cap %s).",
+					req.Args["meters"], req.Args["sku"], domain.Rupees(req.EstimatedSpend),
+					domain.Rupees(req.DailySpendUsedPaise+req.EstimatedSpend), domain.Rupees(autonomy.DailyAutoSpendLimitPaise)),
+				ApprovalOptions: []string{domain.DecisionApprove, domain.DecisionReject},
+			}
+		}
 		if req.EstimatedSpend > autonomy.MaxAutoPOPaise {
 			return Verdict{
 				Decision:      VerdictNeedApproval,
@@ -278,6 +297,31 @@ func (Engine) Evaluate(req Request) Verdict {
 		}
 
 	case "propose_vendor_payout":
+		// DDQ Finding #10: refuse premature payout proposals on still-open lots so
+		// they cannot reserve the (tenant, lot, stage) unique slot and block the
+		// genuine close-lot payout when goods return.
+		if req.TargetLotStatus == domain.LotIssued || req.TargetLotStatus == domain.LotLate {
+			return Verdict{
+				Decision:      VerdictDenyReplan,
+				EffectiveTier: tier,
+				ErrorCode:     "LOT_NOT_CLOSED",
+				Message:       fmt.Sprintf("Lot is still open (%s); Kedon pays karigars automatically once returned goods are reconciled.", req.TargetLotStatus),
+				Constraints:   map[string]any{"lot_status": req.TargetLotStatus},
+				SuggestedFix:  "Wait for lot return reconciliation before proposing a vendor payout, or record an advisory note.",
+			}
+		}
+		if autonomy.DailyAutoSpendLimitPaise > 0 && req.DailySpendUsedPaise+req.EstimatedSpend > autonomy.DailyAutoSpendLimitPaise {
+			return Verdict{
+				Decision:      VerdictNeedApproval,
+				EffectiveTier: Tier2HITL,
+				ErrorCode:     "DAILY_SPEND_CAP_EXCEEDED",
+				Message: fmt.Sprintf("Payout (%s) would push daily autonomous spend to %s, exceeding daily cap of %s.",
+					domain.Rupees(req.EstimatedSpend), domain.Rupees(req.DailySpendUsedPaise+req.EstimatedSpend), domain.Rupees(autonomy.DailyAutoSpendLimitPaise)),
+				ApprovalQuestion: fmt.Sprintf("Approve vendor payout of %s for lot %v? (Daily spend cap %s exceeded.)",
+					domain.Rupees(req.EstimatedSpend), req.Args["lot_code"], domain.Rupees(autonomy.DailyAutoSpendLimitPaise)),
+				ApprovalOptions: []string{domain.DecisionApprove, domain.DecisionReject},
+			}
+		}
 		if req.EstimatedSpend > req.TenantPolicy.AutoPayLimitPaise {
 			return Verdict{
 				Decision:      VerdictNeedApproval,

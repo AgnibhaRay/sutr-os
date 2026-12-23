@@ -60,8 +60,10 @@ func LotWorkflow(ctx workflow.Context, in LotInput) (LotResult, error) {
 
 	returns := workflow.GetSignalChannel(ctx, SignalLotReturn)
 	reassignCh := workflow.GetSignalChannel(ctx, SignalReassignLot)
+	splitCh := workflow.GetSignalChannel(ctx, SignalSplitLot)
 	reassignUpdateCh := workflow.NewBufferedChannel(ctx, 2)
 	lotClosed := false
+	var splitChildFutures []workflow.ChildWorkflowFuture
 	// Synchronous validated Update for live karigar reassignment (rejects closed lots before writing history).
 	_ = workflow.SetUpdateHandlerWithOptions(
 		ctx,
@@ -88,6 +90,23 @@ func LotWorkflow(ctx workflow.Context, in LotInput) (LotResult, error) {
 	lastChallan := ""
 	status := domain.LotCompleted
 
+	applyReturn := func(raw domain.LotReturn) error {
+		r, ok, err := vetReturn(ctx, in, raw, st, seen)
+		if err != nil || !ok {
+			return err
+		}
+		var b activities.Balance
+		if err := workflow.ExecuteActivity(ctx, acts.RecordReturn, activities.RecordReturnInput{LotContext: in.LotContext, Return: r}).Get(ctx, &b); err != nil {
+			return err
+		}
+		st.Issued, st.Returned, st.Rejected = b.Issued, b.Returned, b.Rejected // the ledger is the truth
+		if r.ChallanNo != "" {
+			lastChallan = r.ChallanNo
+		}
+		st.add(ctx, domain.AgentFabric, "Back: %s good, %s rejected", domain.FormatUnits(b.Returned, s.Unit), domain.FormatUnits(b.Rejected, s.Unit))
+		return nil
+	}
+
 wait:
 	for !domain.Reconcile(st.Issued, st.Returned, st.Rejected, s.TolerancePct).Complete {
 		timerCtx, cancel := workflow.WithCancel(ctx)
@@ -97,6 +116,7 @@ wait:
 		}
 		var ret *domain.LotReturn
 		var reassign *domain.ReassignLotRequest
+		var splitNotice *domain.SplitLotNotice
 		fired := false
 		sel := workflow.NewSelector(ctx)
 		sel.AddReceive(returns, func(c workflow.ReceiveChannel, _ bool) {
@@ -114,6 +134,11 @@ wait:
 			c.Receive(ctx, &req)
 			reassign = &req
 		})
+		sel.AddReceive(splitCh, func(c workflow.ReceiveChannel, _ bool) {
+			var notice domain.SplitLotNotice
+			c.Receive(ctx, &notice)
+			splitNotice = &notice
+		})
 		sel.AddFuture(workflow.NewTimer(timerCtx, d), func(f workflow.Future) { fired = f.Get(ctx, nil) == nil })
 		sel.Select(ctx)
 		cancel()
@@ -123,6 +148,40 @@ wait:
 		}
 
 		switch {
+		case splitNotice != nil:
+			// DDQ Finding #3: reduce parent issued balance and spawn child LotWorkflow
+			// inside this execution tree so OrderWorkflow receives full split output.
+			skey := "split:" + splitNotice.IdempotencyKey
+			if seen[skey] {
+				continue
+			}
+			seen[skey] = true
+			if splitNotice.NewIssued > 0 {
+				st.Issued = splitNotice.NewIssued
+				in.Lot.Units = splitNotice.NewIssued
+			} else if splitNotice.MoveUnits > 0 {
+				st.Issued = math.Max(0, st.Issued-splitNotice.MoveUnits)
+				in.Lot.Units = st.Issued
+			}
+			if splitNotice.NewPiecesIn > 0 {
+				in.Lot.PiecesIn = splitNotice.NewPiecesIn
+				l.PiecesIn = splitNotice.NewPiecesIn
+			}
+			l = in.Lot
+			st.add(ctx, domain.AgentOps, "Split %.0f %s → %s (%s); remaining issued now %s",
+				splitNotice.MoveUnits, s.Unit, splitNotice.ChildLot.LotCode, splitNotice.ChildLot.KarigarName, domain.FormatUnits(st.Issued, s.Unit))
+			if splitNotice.ChildLot.WorkflowID != "" {
+				cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{WorkflowID: splitNotice.ChildLot.WorkflowID})
+				childIn := LotInput{
+					LotContext: activities.LotContext{
+						TenantID: in.TenantID, OrderID: in.OrderID, OrderCode: in.OrderCode,
+						ItemName: in.ItemName, Stage: in.Stage, Lot: splitNotice.ChildLot, Policy: in.Policy,
+					},
+					UnitPricePaise: in.UnitPricePaise,
+				}
+				splitChildFutures = append(splitChildFutures, workflow.ExecuteChildWorkflow(cctx, LotWorkflow, childIn))
+			}
+
 		case reassign != nil:
 			rkey := reassign.IdempotencyKey
 			if rkey == "" {
@@ -178,22 +237,9 @@ wait:
 			})
 
 		case ret != nil:
-			r, ok, err := vetReturn(ctx, in, *ret, st, seen)
-			if err != nil {
+			if err := applyReturn(*ret); err != nil {
 				return LotResult{}, err
 			}
-			if !ok {
-				continue
-			}
-			var b activities.Balance
-			if err := workflow.ExecuteActivity(ctx, acts.RecordReturn, activities.RecordReturnInput{LotContext: in.LotContext, Return: r}).Get(ctx, &b); err != nil {
-				return LotResult{}, err
-			}
-			st.Issued, st.Returned, st.Rejected = b.Issued, b.Returned, b.Rejected // the ledger is the truth
-			if r.ChallanNo != "" {
-				lastChallan = r.ChallanNo
-			}
-			st.add(ctx, domain.AgentFabric, "Back: %s good, %s rejected", domain.FormatUnits(b.Returned, s.Unit), domain.FormatUnits(b.Rejected, s.Unit))
 
 		case fired && chasesThisRound < p.MaxChases:
 			chasesThisRound++
@@ -299,7 +345,22 @@ wait:
 				return LotResult{}, err
 			}
 			if dec.Decision == domain.DecisionCloseShort {
-				status = domain.LotShortClosed
+				// DDQ Finding #2: drain any returns that arrived while waiting on
+				// the owner's decision so returned goods & worker wages are never lost!
+				for {
+					var queued domain.LotReturn
+					if !returns.ReceiveAsync(&queued) {
+						break
+					}
+					if err := applyReturn(queued); err != nil {
+						return LotResult{}, err
+					}
+				}
+				if domain.Reconcile(st.Issued, st.Returned, st.Rejected, s.TolerancePct).Complete {
+					status = domain.LotCompleted
+				} else {
+					status = domain.LotShortClosed
+				}
 				break wait
 			}
 			chasesThisRound = 0
@@ -349,6 +410,17 @@ wait:
 			return LotResult{}, err
 		}
 		res.PaidPaise = pr.PaidPaise
+	}
+
+	// Await any split child LotWorkflows carved off this lot so OrderWorkflow
+	// receives the combined stage output and never stalls.
+	for _, cf := range splitChildFutures {
+		var childRes LotResult
+		if err := cf.Get(ctx, &childRes); err != nil {
+			return LotResult{}, err
+		}
+		res.PiecesOut += childRes.PiecesOut
+		res.PaidPaise += childRes.PaidPaise
 	}
 	return res, nil
 }

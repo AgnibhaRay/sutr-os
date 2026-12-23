@@ -26,9 +26,10 @@ const (
 
 // Material movement directions (append-only ledger).
 const (
-	MoveIssue  = "ISSUE"
-	MoveReturn = "RETURN"
-	MoveReject = "REJECT"
+	MoveIssue       = "ISSUE"
+	MoveReturn      = "RETURN"
+	MoveReject      = "REJECT"
+	MoveTransferOut = "TRANSFER_OUT"
 )
 
 // Leak finding kinds — "it finds the money you can't see".
@@ -123,9 +124,23 @@ type OwnerDecision struct {
 
 // DeliveryConfirmation is proof that goods reached the buyer.
 type DeliveryConfirmation struct {
-	IdempotencyKey string `json:"idempotency_key"`
-	ReceivedBy     string `json:"received_by"`
-	Proof          string `json:"proof"`
+	IdempotencyKey   string `json:"idempotency_key"`
+	ReceivedBy       string `json:"received_by"`
+	Proof            string `json:"proof"`
+	Sender           string `json:"sender,omitempty"`
+	UnverifiedSender bool   `json:"unverified_sender,omitempty"`
+}
+
+// SplitLotNotice notifies an active LotWorkflow that move_units were atomically
+// carved off into a sibling lot so the parent reduces its issued target and
+// spawns/tracks the child LotWorkflow inside the order's stage tree.
+type SplitLotNotice struct {
+	IdempotencyKey string        `json:"idempotency_key"`
+	MoveUnits      float64       `json:"move_units"`
+	NewIssued      float64       `json:"new_issued"`
+	NewPiecesIn    int           `json:"new_pieces_in"`
+	ChildLot       LotAssignment `json:"child_lot"`
+	Reason         string        `json:"reason"`
 }
 
 // ReassignLotRequest is sent by the Company Manager / People Agent to move an

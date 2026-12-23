@@ -53,7 +53,7 @@ func (l *TemporalLauncher) StartPurchaseWorkflow(ctx context.Context, req tools.
 	}, PurchaseWorkflow, PurchaseInput{
 		TenantID: req.TenantID, SKU: req.SKU, SupplierName: req.SupplierName,
 		Meters: req.Meters, TriggeredBy: req.TriggeredBy, ThreadID: req.ThreadID,
-		IdempotencyKey: req.IdempotencyKey, Policy: req.Policy,
+		IdempotencyKey: req.IdempotencyKey, PreApproved: req.PreApproved, Policy: req.Policy,
 	})
 	var already *serviceerror.WorkflowExecutionAlreadyStarted
 	if errors.As(err, &already) {
@@ -80,6 +80,10 @@ func (l *TemporalLauncher) StartLotWorkflow(ctx context.Context, req tools.Split
 		return nil
 	}
 	return err
+}
+
+func (l *TemporalLauncher) SignalSplitLot(ctx context.Context, parentWorkflowID string, notice domain.SplitLotNotice) error {
+	return l.Client.SignalWorkflow(ctx, parentWorkflowID, "", SignalSplitLot, notice)
 }
 
 func (l *TemporalLauncher) SignalReassignLot(ctx context.Context, workflowID string, req domain.ReassignLotRequest) error {

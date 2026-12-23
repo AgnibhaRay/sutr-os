@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -115,6 +116,11 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 		compensateStock(cancelReason)
 		discCtx, _ := workflow.NewDisconnectedContext(ctx)
 		discCtx = withTenantPriority(withActivityDefaults(discCtx), in.TenantID, 1)
+		// DDQ Finding #11: close any still-open ISSUED/LATE lots on mid-production cancel.
+		var closedLots int
+		_ = workflow.ExecuteActivity(discCtx, acts.CancelOpenLots, activities.CancelOpenLotsInput{
+			TenantID: in.TenantID, OrderID: in.OrderID, Reason: cancelReason,
+		}).Get(discCtx, &closedLots)
 		msg := fmt.Sprintf("Order %s cancelled (%s). Reserved fabric released if unconsumed.", in.OrderCode, cancelReason)
 		st.Status, st.Stage = domain.OrderCancelled, ""
 		st.add(ctx, domain.AgentOrder, "%s", msg)
@@ -179,6 +185,15 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 			if err != nil {
 				if isCancelled() {
 					return handleCancel()
+				}
+				// DDQ Finding #11: unknown fabric SKU must reject cleanly instead of
+				// hanging/failing in PENDING_APPROVAL.
+				var appErr *temporal.ApplicationError
+				if temporal.IsApplicationError(err) && errors.As(err, &appErr) && appErr.Type() == "UnknownSKU" {
+					_ = status(domain.OrderRejected, "", domain.AgentFabric,
+						fmt.Sprintf("Rejected order %s: unknown fabric SKU %q.", in.OrderCode, sku),
+						"unknown-sku:"+in.OrderID)
+					return OrderResult{Status: domain.OrderRejected}, nil
 				}
 				return OrderResult{}, err
 			}
@@ -248,6 +263,15 @@ func OrderWorkflow(ctx workflow.Context, in domain.OrderInput) (OrderResult, err
 			if err != nil {
 				if isCancelled() {
 					return handleCancel()
+				}
+				// DDQ Finding #11: unknown fabric SKU must reject cleanly instead of
+				// hanging/failing in PENDING_APPROVAL.
+				var appErr *temporal.ApplicationError
+				if temporal.IsApplicationError(err) && errors.As(err, &appErr) && appErr.Type() == "UnknownSKU" {
+					_ = status(domain.OrderRejected, "", domain.AgentFabric,
+						fmt.Sprintf("Rejected order %s: unknown fabric SKU %q.", in.OrderCode, sku),
+						"unknown-sku:"+in.OrderID)
+					return OrderResult{Status: domain.OrderRejected}, nil
 				}
 				return OrderResult{}, err
 			}

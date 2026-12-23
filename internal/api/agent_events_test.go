@@ -110,6 +110,9 @@ func TestBuildAgentEvents_FullLifecycle(t *testing.T) {
 				sawSubAgent = true
 			}
 		case "tool.approval_resolved":
+			if ev.TurnNo != 2 {
+				t.Fatalf("expected escalation at t0+13s (before turn 3 at t0+15s) to map to TurnNo 2, got %d", ev.TurnNo)
+			}
 			if ev.Escalation != nil && ev.Escalation.Decision == "reject" && strings.Contains(ev.Escalation.Note, "30000") {
 				sawApproval = true
 			}

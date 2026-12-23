@@ -30,6 +30,7 @@
   color-scheme:dark;
 }
 *,*::before,*::after{box-sizing:border-box}
+[hidden]{display:none!important}
 html,body{height:100%;margin:0}
 body{
   background:var(--bg);
@@ -145,8 +146,11 @@ button.ghost:hover:not(:disabled){color:var(--text);background:var(--surface-2)}
   .workbench{grid-template-columns:280px minmax(0,1fr) 310px}
 }
 @media (max-width:1024px){
-  body{overflow:auto}
-  .workbench{grid-template-columns:1fr;overflow:visible;block-size:auto}
+  html,body{height:auto;overflow:auto}
+  .workbench{grid-template-columns:1fr;grid-auto-rows:auto;overflow:visible;block-size:auto}
+  .pane{border-inline-end:0;border-block-end:1px solid var(--line)}
+  .pane .scroller{overflow:visible}
+  aside[aria-label="Agent sessions"] .scroller{max-block-size:280px;overflow-y:auto}
 }
 
 .pane{
@@ -246,7 +250,7 @@ search input[type="search"]{
 .st-RUNNING{color:var(--accent-soft);border-color:rgba(79,107,255,.45);background:rgba(79,107,255,.15)}
 .st-WAITING_HITL{color:var(--warn);border-color:rgba(245,181,68,.55);background:rgba(245,181,68,.16)}
 .st-COMPLETED,.st-EXECUTED,.st-ALLOW,.st-RESOLVED{color:var(--ok);border-color:rgba(52,211,153,.4);background:rgba(52,211,153,.12)}
-.st-BLOCKED,.st-FAILED,.st-BLOCK_FATAL,.st-DENIED,.st-TIER_3_PROHIBITED{color:var(--bad);border-color:rgba(255,107,122,.45);background:rgba(255,107,122,.12)}
+.st-BLOCKED,.st-FAILED,.st-CANCELLED,.st-BLOCK_FATAL,.st-DENIED,.st-TIER_3_PROHIBITED{color:var(--bad);border-color:rgba(255,107,122,.45);background:rgba(255,107,122,.12)}
 .st-DENY_REPLAN,.st-NEED_APPROVAL,.st-OWNER_REJECTED,.st-CAS_CONFLICT,.st-CONFLICT,.st-TIER_2_HITL{color:var(--warn);border-color:rgba(245,181,68,.45);background:rgba(245,181,68,.12)}
 .st-TIER_1_AUTO_WRITE{color:var(--sky);border-color:rgba(56,189,248,.4);background:rgba(56,189,248,.1)}
 .st-TIER_0_READ{color:var(--muted);border-color:var(--line-hi);background:var(--surface-2)}
@@ -501,6 +505,7 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
     <span class="stream-pill" id="stream-pill">Connecting</span>
     <nav aria-label="Primary">
       <ul class="nav-links">
+        <li><a href="/live">Live Stage</a></li>
         <li><a href="/agents" aria-current="page">Agent Harness</a></li>
         <li><a href="/">Fleet Console</a></li>
         <li><a href="http://localhost:8233" target="_blank" rel="noopener">Temporal UI ↗</a></li>
@@ -705,7 +710,8 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
   function parseHashSession() {
     const h = location.hash || '';
     if (h.startsWith('#session=')) return decodeURIComponent(h.slice('#session='.length));
-    return '';
+    const q = new URLSearchParams(location.search).get('session');
+    return q || '';
   }
 
   function relTime(iso) {
@@ -775,9 +781,11 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
     label.textContent = parts.join(' · ');
   }
 
-  // Open SSE stream for the fleet session tree (left sidebar).
+  // Open SSE stream for the fleet session tree (single SSE connection per visible
+  // tab so browsers never exhaust HTTP/1.1's 6-connection per-origin pool).
   function connectFleetStream() {
-    if (state.fleetES) state.fleetES.close();
+    if (state.fleetES) { state.fleetES.close(); state.fleetES = null; }
+    if (document.hidden) return;
     const es = new EventSource(`${API}/agent-stream`);
     state.fleetES = es;
 
@@ -798,7 +806,9 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
           selectSession(target);
         } else if (!state.selectedID && state.sessions.length > 0) {
           selectSession(state.sessions[0].workflow_id);
-        } else if (!state.selectedID) {
+        } else if (state.selectedID) {
+          void fetchSessionEvents(state.selectedID);
+        } else {
           renderStage();
           renderInspector();
         }
@@ -810,46 +820,48 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
     };
   }
 
-  // Select a session and open its dedicated live AgentEvents SSE stream.
+  let sessionPollTimer = null;
+  async function fetchSessionEvents(wfID) {
+    if (!wfID || document.hidden) return;
+    try {
+      const r = await fetch(`${API}/agent-sessions/${encodeURIComponent(wfID)}/events`);
+      if (!r.ok) return;
+      const bundle = await r.json();
+      if (state.selectedID !== wfID) return;
+      const prevCount = state.bundle?.events?.length || 0;
+      const sameSession = state.bundle?.session?.workflow_id === bundle.session?.workflow_id;
+      const prevSig = state.bundle ? JSON.stringify(state.bundle) : '';
+      const nextSig = JSON.stringify(bundle);
+      if (prevSig === nextSig) return;
+      state.bundle = bundle;
+      document.getElementById('sync-time').textContent = `synced ${clockTime(new Date().toISOString())}`;
+      document.title = `${bundle.session.agent_name} · Agent Harness · Kedon`;
+      renderStage();
+      renderInspector();
+      if (sameSession && bundle.events.length > prevCount) {
+        const newest = bundle.events[bundle.events.length - 1];
+        announce(`${newest.agent_name}: ${newest.title}`);
+      }
+    } catch { /* retry on next tick */ }
+  }
+
+  // Select a session and hydrate its live AgentEvents stream cleanly.
   function selectSession(wfID) {
     if (!wfID) return;
-    if (state.selectedID === wfID && state.sessionES) return;
+    const changed = state.selectedID !== wfID;
     state.selectedID = wfID;
     history.replaceState(null, '', `#session=${encodeURIComponent(wfID)}`);
     renderSessionTree();
-
-    if (state.sessionES) {
-      state.sessionES.close();
-      state.sessionES = null;
+    if (changed || !state.bundle || state.bundle.session?.workflow_id !== wfID) {
+      void fetchSessionEvents(wfID);
     }
-
-    const es = new EventSource(`${API}/agent-sessions/${encodeURIComponent(wfID)}/stream`);
-    state.sessionES = es;
-
-    es.addEventListener('snapshot', (ev) => {
-      try {
-        const bundle = JSON.parse(ev.data);
-        const prevCount = state.bundle?.events?.length || 0;
-        const sameSession = state.bundle?.session?.workflow_id === bundle.session?.workflow_id;
-        state.bundle = bundle;
-        document.getElementById('sync-time').textContent = `synced ${clockTime(new Date().toISOString())}`;
-        document.title = `${bundle.session.agent_name} · Agent Harness · Kedon`;
-        renderStage();
-        renderInspector();
-        if (sameSession && bundle.events.length > prevCount) {
-          const newest = bundle.events[bundle.events.length - 1];
-          announce(`${newest.agent_name}: ${newest.title}`);
-        }
-      } catch { /* ignore */ }
-    });
-
-    es.onerror = () => {
-      // Fallback one-shot fetch in case session hasn't flushed yet.
-      fetch(`${API}/agent-sessions/${encodeURIComponent(wfID)}/events`)
-        .then(r => r.ok ? r.json() : null)
-        .then(b => { if (b && state.selectedID === wfID) { state.bundle = b; renderStage(); renderInspector(); } })
-        .catch(() => {});
-    };
+    if (sessionPollTimer) { clearInterval(sessionPollTimer); sessionPollTimer = null; }
+    sessionPollTimer = setInterval(() => {
+      const st = state.bundle?.session?.status;
+      if (!document.hidden && (!st || st === 'RUNNING' || st === 'WAITING_HITL')) {
+        void fetchSessionEvents(state.selectedID);
+      }
+    }, 1500);
   }
 
   // Build parent -> children hierarchy for left sidebar.
@@ -1014,18 +1026,24 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
       expandBtn
     ));
 
-    // Group events by TurnNo while preserving chronological order.
+    // Group events by TurnNo and enforce strict numeric turn order (Turn 0..N,
+    // followed by Session Outcome) even if an out-of-band escalation row was
+    // stamped slightly earlier than a sibling event.
     const groups = [];
     const groupMap = new Map();
     for (const ev of events) {
       const key = ev.type.startsWith('session.') && ev.type !== 'session.started' ? 'terminal' : `turn-${ev.turn_no}`;
       if (!groupMap.has(key)) {
-        const g = { key, turnNo: ev.turn_no, isTerminal: key === 'terminal', items: [] };
+        const g = { key, turnNo: Number(ev.turn_no || 0), isTerminal: key === 'terminal', items: [] };
         groupMap.set(key, g);
         groups.push(g);
       }
       groupMap.get(key).items.push(ev);
     }
+    groups.sort((a, b) => {
+      if (a.isTerminal !== b.isTerminal) return a.isTerminal ? 1 : -1;
+      return a.turnNo - b.turnNo;
+    });
 
     const ol = el('ol', { class: 'turn-list' });
     for (const g of groups) {
@@ -1211,7 +1229,7 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
       );
     }
 
-    if (ev.type === 'session.completed' || ev.type === 'session.blocked' || ev.type === 'session.failed') {
+    if (ev.type === 'session.completed' || ev.type === 'session.blocked' || ev.type === 'session.failed' || ev.type === 'session.cancelled') {
       const isBad = ev.type !== 'session.completed';
       return el('article', { class: `ev-card ev-terminal${isBad ? ' bad' : ''}` },
         el('div', { class: 'ev-top' },
@@ -1437,8 +1455,9 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
       el('div', { class: 'meter-track', role: 'progressbar', 'aria-valuenow': String(pct), 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-label': 'Daily token budget usage' }, fill),
       el('dl', { class: 'kv-list' },
         kvRow('Daily Tokens', `${fmtNum(used)} / ${fmtNum(cap)}`),
-        kvRow('Auto-PO Cap', `₹${fmtNum((state.autonomy.auto_po_limit_paise || 0) / 100)}`),
-        kvRow('Rework Cap', `${state.autonomy.max_rework_pct_auto_assign ?? 10}%`),
+        kvRow('Auto-PO Cap', `₹${fmtNum((state.autonomy.max_auto_po_paise || 0) / 100)}`),
+        kvRow('Daily Spend Cap', `₹${fmtNum((state.autonomy.daily_auto_spend_limit_paise || 10000000) / 100)}`),
+        kvRow('Rework Cap', `${state.autonomy.max_auto_rework_pct ?? 10}%`),
         kvRow('Max Delegation Depth', String(state.autonomy.max_delegation_depth ?? 3))
       )
     );
@@ -1502,6 +1521,14 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
   });
   document.getElementById('close-launch-btn').addEventListener('click', () => dlg.close());
   document.getElementById('cancel-launch-btn').addEventListener('click', () => dlg.close());
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    dlg.addEventListener('click', (event) => {
+      if (event.target !== dlg) return;
+      const r = dlg.getBoundingClientRect();
+      const inside = r.top <= event.clientY && event.clientY <= r.top + r.height && r.left <= event.clientX && event.clientX <= r.left + r.width;
+      if (!inside) dlg.close();
+    });
+  }
   launchMode.addEventListener('change', syncLaunchFields);
 
   document.getElementById('launch-form').addEventListener('submit', async (e) => {
@@ -1578,6 +1605,21 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
     const id = parseHashSession();
     if (id && id !== state.selectedID) selectSession(id);
   });
+  const closeStreams = () => {
+    if (state.fleetES) { state.fleetES.close(); state.fleetES = null; }
+    if (state.sessionES) { state.sessionES.close(); state.sessionES = null; }
+    if (sessionPollTimer) { clearInterval(sessionPollTimer); sessionPollTimer = null; }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (state.fleetES) { state.fleetES.close(); state.fleetES = null; }
+    } else {
+      connectFleetStream();
+      if (state.selectedID) void fetchSessionEvents(state.selectedID);
+    }
+  });
+  window.addEventListener('pagehide', closeStreams);
+  window.addEventListener('beforeunload', closeStreams);
 
   // Boot
   loadSpecs();

@@ -2,3 +2,7 @@ bin/
 *.log
 .DS_Store
 .env
+web/node_modules/
+web/.next/
+web/out/
+*.tsbuildinfo

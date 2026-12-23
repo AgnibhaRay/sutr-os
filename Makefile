@@ -1,4 +1,4 @@
-.PHONY: up down reset test build api worker sim sim-order demo docker-full docker-demo
+.PHONY: up down reset test build api worker sim sim-order demo docker-full docker-demo web
 
 up:
 	docker compose up -d
@@ -39,3 +39,6 @@ sim-order:
 
 demo:
 	./scripts/demo.sh
+
+web:
+	cd web && npm run dev

@@ -1,7 +1,10 @@
 # AGENTS.md — Repository Guide for Coding Agents
 
-If you are an AI coding agent asked to inspect, benchmark, or validate this repository:
+If you are an AI coding agent asked to inspect, demo, benchmark, or validate this repository:
 
-1. Read **[VERIFICATION.md](./VERIFICATION.md)** for the full architecture map, honest v1 boundaries (real Postgres/Temporal/Go concurrency vs. simulated bank/WhatsApp), and the **8-part independent verification & performance audit protocol**.
-2. Run every test empirically — starting with `make reset && go vet ./... && go test -race -v -count=1 ./internal/...` — then test live orchestration, mid-payout chaos crashes, concurrent stock locking, RBAC/prompt-injection guards, and HTTP/Temporal load performance using your own data.
-3. Give an **unbiased engineering assessment**: report verified metrics, any bugs or race conditions found, and real bottlenecks for scaling to 500 factories. Do not parrot marketing claims from `README.md` without verifying them first.
+1. **Boot the full stack and open the live UIs first** (see **[CLAUDE.md](./CLAUDE.md)** for exact commands):
+   - Zero-install Docker: `docker compose --profile full up --build -d` (boots Postgres 17, Temporal, Go API, Go Worker, and the Next.js 15 editorial UI).
+   - Wait for `http://127.0.0.1:8080/healthz` and `http://127.0.0.1:3000/` to return HTTP 200, open `http://127.0.0.1:3000` and `http://127.0.0.1:8080/agents` for the user (plus share `http://127.0.0.1:8080/live`, `http://127.0.0.1:8080/`, and Temporal UI `http://127.0.0.1:8233`), and keep them running while you test so the user sees live SSE activity.
+2. **Read [VERIFICATION.md](./VERIFICATION.md)** for the full architecture map, honest v1 boundaries (real Postgres/Temporal/Go/Next.js concurrency vs. simulated bank/WhatsApp), and the **9-part independent verification & performance audit protocol**.
+3. **Run every test empirically using your own invented test data** — starting with `go vet ./... && go test -race -v -count=1 ./internal/...` and `cd web && npm run typecheck && npm run build` — then test live autonomous agents, Tier-2 HITL approve/reject-replan, mid-payout chaos crashes, concurrent stock locking, fail-closed RBAC / CaMeL prompt-injection guards, HTTP/Temporal load performance, and live multi-UI SSE behavior.
+4. **Give an unbiased engineering assessment:** report verified metrics, any bugs or race conditions found, and real bottlenecks for scaling to 500 factories. Do not parrot marketing claims from `README.md` without verifying them first, and never print or log API keys.

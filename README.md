@@ -6,26 +6,32 @@ Instead of wrapping an LLM around REST endpoints, `kedon-agent` separates **unst
 
 ---
 
-## 60-Second Live Demo (with Real Crash Recovery)
+## 60-Second Live Demo (with Real Crash Recovery & 4 Live UIs)
 
-### Option A — Zero local dependencies (Docker only — no Go, Postgres, or Temporal needed)
+### Option A — Zero local dependencies (Docker only — no Go, Node, Postgres, or Temporal needed)
 ```bash
-docker compose --profile demo up --build
-# Or clean stack without simulator (to send your own data):
-# docker compose --profile full up --build
+# Clean stack (Postgres + Temporal + Go API + Worker + Next.js :3000 UI) ready for your own data:
+docker compose --profile full up --build -d
+
+# Or full animated demo with black-box Hinglish simulator:
+# docker compose --profile demo up --build
 ```
 
-### Option B — Local Go + Docker Postgres/Temporal (with live chaos crash demo)
-Prerequisites: **Go 1.24+** and **Docker**.
+### Option B — Local Go + Node + Docker Postgres/Temporal (with live chaos crash demo)
+Prerequisites: **Go 1.24+**, **Node 22+** (optional, for the Next.js `:3000` UI), and **Docker**.
 
 ```bash
 make demo
+# In a second terminal (optional Next.js editorial UI):
+make web
 ```
 
 Then open:
-- **Agent Harness Session UI (Live SSE, Turns, Tool Policies & Sub-Agents):** `http://localhost:8080/agents`
-- **Owner Fleet Console:** `http://localhost:8080`
-- **Temporal Web UI:** `http://localhost:8233`
+- **Live Editorial UI (Next.js 15 + React Flow + SSE):** `http://127.0.0.1:3000`
+- **Agent Harness Session UI (Live SSE, Turns, Tier-2 HITL, Tool Policies & Sub-Agents):** `http://127.0.0.1:8080/agents`
+- **Go Embedded Live Stage (Zero-Node Constellation):** `http://127.0.0.1:8080/live`
+- **Owner Fleet Console:** `http://127.0.0.1:8080/`
+- **Temporal Web UI:** `http://127.0.0.1:8233`
 
 ### What happens in the demo
 `make demo` seeds a Kolkata kurta factory (**Meena Garments**, 1 factory day compressed to 6s), places a 200-kurta order for **Sohan Exports**, and launches a black-box karigar/buyer simulator (`cmd/sim`) speaking Hinglish over the public inbox webhook:
@@ -146,7 +152,8 @@ internal/
   schedule/     Idempotent Temporal Schedule bootstrapper (IST timezone + anti-thundering-herd jitter)
   activities/   Idempotent Temporal activities (agent runtime + sender-verified inbox + factory sinks + Chaos crash)
   workflow/     AutonomousAgentWorkflow (durable ReAct) + Order, Lot, Payment, Dispatch, Purchase, Inbox, Supervisor
-  api/          HTTP routes (/agents, /agents/run, /agent-stream, /manage, /inbox) + Agent Harness UI & Fleet Console
+  api/          HTTP routes (/live, /live-stream, /agents, /agents/run, /agent-stream, /manage, /inbox) + embedded Live Stage, Agent Harness UI & Fleet Console
+web/            Next.js 15 + React 19 + React Flow + Tailwind v4 editorial UI (:3000, SSE proxy `/api/live-stream` + `web/Dockerfile`)
 migrations/
   001_init.sql               Schema, constraints, partial payment index, composite indexes, RLS, append-only triggers
   002_seed_demo.sql          Demo factory + 7 karigars + fabric stock + initial context

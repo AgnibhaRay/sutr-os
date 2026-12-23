@@ -74,6 +74,23 @@ services:
       LLM_ACTIVITIES_PER_SECOND: ${LLM_ACTIVITIES_PER_SECOND:-10}
     restart: unless-stopped
 
+  # Next.js 15 live editorial UI: http://127.0.0.1:3000
+  web:
+    build:
+      context: ./web
+      args:
+        KEDON_API_URL: http://api:8080
+    profiles: ["full", "demo"]
+    depends_on:
+      - api
+    environment:
+      KEDON_API_URL: http://api:8080
+      HOSTNAME: "0.0.0.0"
+      PORT: "3000"
+    ports:
+      - "127.0.0.1:3000:3000"
+    restart: unless-stopped
+
   # Full animated demo with zero Go installed: `docker compose --profile demo up --build`
   sim:
     build: .

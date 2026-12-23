@@ -49,29 +49,42 @@ To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
 | `internal/activities/` | Idempotent Temporal activities (`LoadAgentContext`, `ReasonOneTurn`, `EvaluateToolPolicy`, `ExecuteGovernedTool`, `CompactAgentMemory` + factory sinks + heartbeats) + `Chaos.CrashAfterTransfer` |
 | `internal/workflow/` | **`AutonomousAgentWorkflow`** (durable ReAct loop + self-correction + mid-loop HITL + delegation DAG + race-free `ContinueAsNew`) + deterministic sinks (`OrderWorkflow`, `LotWorkflow`, `PaymentWorkflow`, `DispatchWorkflow`, `PurchaseWorkflow`, `InboxWorkflow`, `FactorySupervisorWorkflow`), `WorkflowReplayer` tests |
 | `internal/schedule/` | Idempotent Temporal Schedule registration (`Asia/Kolkata`, jittered `standup`, `stock_audit`, `quality_audit`, `invoice_chase`) |
-| `internal/api/` | HTTP routes (`/agents/run`, `/agent-sessions`, `/tool-executions`, `/manage`, `/ask`, Temporal-first `/inbox`, synchronous Update `/resolve`) + live Fleet Console (`console.html`) |
+| `internal/api/` | HTTP routes (`/live`, `/live-stream`, `/agents`, `/agents/run`, `/agent-sessions`, `/agent-stream`, `/tool-executions`, `/manage`, `/ask`, Temporal-first `/inbox`, synchronous Update `/resolve`) + embedded Live Stage (`live.html`), Agent Harness Session UI (`agents.html`), and Fleet Console (`console.html`) |
+| `web/` | Next.js 15 + React 19 + `@xyflow/react` + Tailwind v4 live editorial frontend (`:3000`), SSE proxy (`/api/live-stream`), interactive React Flow agent graph, New Order & Agent Inspector modals, and zero-install `web/Dockerfile` |
 | `cmd/worker`, `cmd/api`, `cmd/sim` | Dual autoscaled Temporal workers (`kedon-fleet` + rate-limited `kedon-llm`), graceful-shutdown HTTP server, black-box karigar/buyer simulator |
 
 ---
 
 ## 3. Setup & Running Cleanly
 
-- **Zero-install (Docker only — no Go, Postgres, or Temporal required locally):**
+- **Zero-install (Docker only — no Go, Node, Postgres, or Temporal required locally):**
   ```bash
-  # Clean stack (Postgres + Temporal + API + Worker) ready for your own test data
+  # Clean stack (Postgres + Temporal + API + Worker + Next.js :3000 UI) ready for your own test data
   docker compose --profile full up --build -d
+
+  # Wait until ready, then open the UIs for the user:
+  until curl -sf http://127.0.0.1:8080/healthz >/dev/null; do sleep 1; done
+  until curl -sf -o /dev/null http://127.0.0.1:3000/; do sleep 1; done
 
   # Or run Go tests inside a container if Go is not installed on the host:
   docker run --rm --network host -v "$PWD":/src -w /src golang:1.27-alpine go test -v -count=1 ./internal/...
   ```
-- **Local Go 1.24+ + Docker (recommended for `-race` and fast iteration):**
+- **Local Go 1.24+ & Node 22+ + Docker (recommended for `-race` and fast iteration):**
   ```bash
   # Start fresh Postgres (:5433) and Temporal (:7233, UI :8233)
   make reset
 
-  # Build all binaries
+  # Build all Go binaries & Next.js production bundle
   make build
+  (cd web && npm install && npm run build)
   ```
+
+Live UIs once running:
+- **Next.js Live Editorial UI:** `http://127.0.0.1:3000`
+- **Agent Harness Session UI (Live SSE + Tier-2 HITL):** `http://127.0.0.1:8080/agents`
+- **Go Embedded Live Stage:** `http://127.0.0.1:8080/live`
+- **Owner Fleet Console:** `http://127.0.0.1:8080/`
+- **Temporal Web UI:** `http://127.0.0.1:8233`
 
 Key environment variables (all optional; defaults match `docker-compose.yml`):
 - `DATABASE_URL` (default `postgres://kedon:kedon@127.0.0.1:5433/kedon?sslmode=disable`)
@@ -94,14 +107,16 @@ Key environment variables (all optional; defaults match `docker-compose.yml`):
 
 Run every check below — preferably inserting **your own** test tenants, orders, karigars, and messy Hinglish/English messages rather than relying solely on the demo simulator.
 
-### Check 1: Static Analysis & Race-Detector Test Suite
+### Check 1: Static Analysis, Race-Detector Test Suite & Frontend Build
 ```bash
 go vet ./...
 go test -race -v -count=1 ./internal/...
+(cd web && npm run typecheck && npm run build)
 ```
 Verify:
-- Zero compiler warnings, zero vet issues, **zero data races** across all 10 tested packages (`agent`, `api`, `codec`, `domain`, `harness`, `ledger`, `llm`, `manager`, `policy`, `workflow`).
-- Confirm Postgres integration tests actually ran against `:5433` (not skipped!), including `TestCAS_SplitLotAndReassignRejectStaleVersion` and `TestToolExecutions_IdempotencyAndTurnsObservationMasking`.
+- Zero compiler warnings, zero vet issues, **zero data races** across all 11 tested Go packages (`activities`, `agent`, `api`, `codec`, `domain`, `harness`, `ledger`, `llm`, `manager`, `policy`, `workflow`).
+- Confirm Postgres integration tests actually ran against `:5433` (not skipped!), including `TestCAS_SplitLotAndReassignRejectStaleVersion`, `TestToolExecutions_IdempotencyAndTurnsObservationMasking`, `TestAgentHarness_LivePostgresEndpointsAndSSE`, and `TestLiveOrchestration_SnapshotAndSSE`.
+- Confirm Next.js 15 TypeScript check and production build exit `0`.
 
 ### Check 2: Database Immutability & Constraint Enforcement
 Connect directly to Postgres (`docker compose exec -T postgres psql -U kedon -d kedon`) and attempt illegal mutations:
@@ -165,6 +180,13 @@ Run load tests against the running stack and report concrete numbers:
 2. **Webhook burst & deduplication:** Fire 100 concurrent `POST /v1/tenants/{tenant}/inbox` requests (50 unique messages + 50 duplicate `external_id` retries). Verify zero 5xx errors, exact duplicate detection (`"duplicate": true`), and clean Temporal worker processing.
 3. **Multi-order concurrency:** Spawn 10–20 simultaneous orders and monitor worker CPU/RSS memory, goroutine count, and Temporal task queue lag.
 4. **Horizontal worker scaling:** Start **2–3 concurrent `./bin/worker` processes** on `kedon-fleet`, kill one mid-load, and verify remaining workers seamlessly absorb all tasks with zero duplicate payouts or dropped signals.
+
+### Check 9: Live Frontend, Multi-Tab SSE & Interactive HITL UI Verification
+Verify every user-facing UI works empirically against the live stack (using a browser tool or headless Playwright/curl checks):
+1. **All 4 UIs load cleanly:** `http://127.0.0.1:3000/`, `http://127.0.0.1:8080/agents`, `http://127.0.0.1:8080/live`, and `http://127.0.0.1:8080/` all return HTTP 200 with zero browser console errors and zero failed network requests.
+2. **Multi-tab SSE resilience:** Open `/live` and `/agents` simultaneously (plus `:3000` via `/api/live-stream`). Confirm SSE streams stay live without exhausting HTTP/1.1's 6-connection per-origin pool — launching a new agent from `/agents` (`+ Launch Agent`) or dispatching a directive from `:3000` must succeed immediately without hanging.
+3. **Interactive Graph & Modals (`:3000`):** Switch to the **Graph** tab, click an agent node directly (e.g., `Fabric & Purchase` or `Company Manager`), confirm the inspector modal opens with accurate PO costs (`cost_paise`) and `#session=` deep link into `/agents`, and test the **New order** modal + **Memory** tab governance caps.
+4. **Live Tier-2 HITL Approve / Reject & Replan (`/agents`):** Launch a mission proposing a PO above the `₹50,000` auto-PO cap (e.g. 500m of `cambric-ivory`). Confirm the inline amber **Tier-2 Tool Approval Required** card appears live, submit **Reject & Replan** with an owner note (e.g. `"Too expensive, order 150m instead"`), and verify the agent replans cleanly and displays turns in strict chronological order (`Turn 0 → Turn 1 → ... → Session Outcome`).
 
 ---
 

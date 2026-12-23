@@ -38,7 +38,7 @@ import (
 	"github.com/AryaMajumder38/kedon-agent/internal/workflow"
 )
 
-//go:embed console.html agents.html
+//go:embed console.html agents.html live.html
 var consoleFS embed.FS
 
 const maxRequestBodyBytes = 1 << 20 // 1 MiB DoS cap on all POST payloads
@@ -152,7 +152,14 @@ func (s *Server) Routes() http.Handler {
 		setHTMLSecurityHeaders(w)
 		_, _ = w.Write(b)
 	})
+	mux.HandleFunc("GET /live", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := consoleFS.ReadFile("live.html")
+		setHTMLSecurityHeaders(w)
+		_, _ = w.Write(b)
+	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"ok": "true"}) })
+	mux.HandleFunc("GET /v1/tenants/{tenant}/live-snapshot", s.auth(s.getLiveSnapshot))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/live-stream", s.auth(s.streamLiveOrchestration))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/dashboard", s.auth(s.dashboard))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/stock", s.auth(s.listStock))
 	mux.HandleFunc("POST /v1/tenants/{tenant}/stock/{sku}/restock", s.auth(s.restock))

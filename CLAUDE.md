@@ -1,25 +1,74 @@
-# CLAUDE.md — Independent Review & Verification Instructions
+# CLAUDE.md — Claude Code First-Run, Live UI Launch & Independent Audit Guide
 
-When you open or clone this repository to evaluate it, treat it as an **independent engineering audit**. Do not assume claims in `README.md` work — verify them empirically with your own test data and stress tests.
+When the user asks you to inspect, test, or evaluate this repository, follow this **two-phase protocol** automatically:
+1. **Boot the full stack and open the live UIs first** so the user can immediately interact with the system and watch your tests stream live over SSE.
+2. **Run a thorough, independent empirical audit using your own invented test data** — never parrot claims in `README.md` without proving them against the running Postgres, Temporal, Go, and Next.js stack.
 
-## What This Repo Is
-`kedon-agent` is a **Go + Temporal + PostgreSQL** autonomous multi-agent backend modeled after a garment manufacturing OS (orders, karigar work orders, append-only fabric & stock ledgers, exactly-once payouts, autonomous fabric procurement, dispatch, episodic memory, intent-scoped harnesses, and an end-to-end Company Manager orchestrator).
+---
 
-## Required Reading Before Testing
-Read **[VERIFICATION.md](./VERIFICATION.md)** in full. It contains:
-- The exact codebase map and honest scope (what is real vs. mocked in v1)
-- Clean boot instructions (`make reset`, `make build`)
-- An **8-part independent audit & performance test protocol** covering:
-  1. `go vet ./...` and `go test -race -v -count=1 ./internal/...`
-  2. Postgres append-only triggers & uniqueness constraints
-  3. Live mid-payout worker crash (`KEDON_CHAOS_CRASH_AFTER_TRANSFER=true`) & duplicate bill blocking
-  4. Concurrent fabric stock oversell stress test & cancellation Saga (`ReleaseStock`)
-  5. Live Autonomous Agent Runtime (`POST /agents/run`, `AutonomousAgentWorkflow`, self-correction on `DENY_REPLAN`, CAS `SplitLotCAS`/`ReassignLotCAS`, `delegate_to_agent`, `agent_sessions` & `tool_executions`) plus Company Manager (`POST /manage`), `PurchaseWorkflow`, synchronous Temporal Updates (`UpdateOwnerDecision`, `UpdateReassignLot`), `shared_context`, and `agent_messages`
-  6. Multi-year `FactorySupervisorWorkflow` & persistent `AutonomousAgentWorkflow` (`ContinueAsNew` + `AllHandlersFinished` + `ReceiveAsync` drain), jittered Temporal Schedules, dual queues (`kedon-fleet` + `kedon-llm`), and `workflow.GetVersion` / `WorkflowReplayer` replay safety
-  7. Fail-closed RBAC (empty role / `karigar` / `manager` / `owner`), DeepMind CaMeL `UNTRUSTED_EXTERNAL` taint blocking on financial/PO sinks, HMAC/Bearer guards, `AES-256-GCM` payload codec, loop-breaker/circuit-breaker, and indirect prompt-injection / hallucination guards
-  8. Load & latency benchmarks (`/dashboard` parallel `errgroup` p50/p95, concurrent `/inbox` webhook bursts, multi-worker failover)
+## Phase 1: Boot Everything & Open the Live UIs Immediately
 
-## Rules for Your Audit
-- **Generate your own realistic test inputs** (new orders, custom Hinglish/English messages, concurrent bursts, adversarial prompts) instead of only running `make demo`.
-- **Report both passes and real weaknesses/bugs** objectively, with exact metrics and reproduction steps.
-- **Do not modify application code** unless the user explicitly asks you to fix something you discovered.
+### Step 1 — Start the full stack (Zero-install Docker OR Local Go + Node)
+Check whether ports `8080` and `3000` are already serving healthy responses (`curl -sf http://127.0.0.1:8080/healthz` and `curl -sf -o /dev/null http://127.0.0.1:3000/`). If not, start everything cleanly:
+
+**Option A — Zero local installs (Docker only — boots Postgres 17, Temporal, Go API, Go Worker, and Next.js `:3000` UI):**
+```bash
+# Clean start (or omit `down -v` if preserving state)
+docker compose --profile demo down -v
+docker compose --profile full up --build -d
+```
+
+**Option B — Local Go 1.24+ & Node 22+ (recommended if running `go test -race` directly on host):**
+```bash
+make reset && make build
+./bin/worker &
+./bin/api &
+(cd web && npm install && npm run build && npm run start) &
+```
+
+> **Live LLM vs. Offline Mode:**
+> - Everything boots and passes all deterministic + offline-agent checks **with zero API keys**.
+> - If the user provides an OpenAI-compatible key (e.g. `GEMINI_API_KEY`, `KEDON_LLM_API_KEY`, or `OPENAI_API_KEY`), pass `KEDON_LLM_API_KEY`, `KEDON_LLM_BASE_URL` (e.g. `https://generativelanguage.googleapis.com/v1beta/openai`), and `KEDON_LLM_MODEL` (e.g. `gemini-2.5-flash` or `gemini-3.1-flash-lite-preview`) to both `api` and `worker`. **Never print, echo, log, or commit any API key.**
+
+### Step 2 — Wait for health & open the UIs for the user
+Wait until both endpoints respond HTTP 200:
+```bash
+until curl -sf http://127.0.0.1:8080/healthz >/dev/null; do sleep 1; done
+until curl -sf -o /dev/null http://127.0.0.1:3000/; do sleep 1; done
+```
+
+Then **open the primary UIs in the user's browser** (on macOS: `open http://127.0.0.1:3000 http://127.0.0.1:8080/agents`; on Linux: `xdg-open` if available) and immediately share all live URLs with the user:
+
+| UI | URL | What the user can interact with live |
+|---|---|---|
+| **Live Editorial UI (Primary Demo)** | `http://127.0.0.1:3000` | Conversational Company Manager + Hinglish WhatsApp input, live React Flow agent graph (click any node to inspect tools/sessions), Timeline, Memory & Governance caps, New Order modal |
+| **Agent Harness Session UI** | `http://127.0.0.1:8080/agents` | Temporal-style live SSE session tree, turn-by-turn `AgentEvents` stream, inline **Tier-2 HITL Approve / Reject & Replan** cards, CaMeL taint badges, tool policy matrix, `+ Launch Agent` presets |
+| **Go Embedded Live Stage** | `http://127.0.0.1:8080/live` | Zero-Node live agent constellation & interactive inspector built directly into the Go binary |
+| **Owner Fleet Console** | `http://127.0.0.1:8080/` | Full operational dashboard: orders, lots, warehouse stock, POs, WhatsApp inbox/outbox, `shared_context` blackboard, `agent_messages` bus |
+| **Temporal Web UI** | `http://127.0.0.1:8233` | Raw Temporal workflow histories, durable timers, Signals/Updates, and active Schedules |
+
+Leave the servers running while you execute Phase 2 so the user can watch your live test orders, Hinglish karigar breakdowns, Tier-2 HITL pauses, and prompt-injection blocks appear in real time.
+
+---
+
+## Phase 2: Independent Empirical Audit (With Your Own Data)
+
+Read **[VERIFICATION.md](./VERIFICATION.md)** in full and execute its **9-part verification & performance audit protocol**:
+
+1. **Static analysis, Go `-race` tests & Next.js build:** `go vet ./...`, `go test -race -v -count=1 ./internal/...` (all 11 packages against live Postgres, zero skips), and `cd web && npm run typecheck && npm run build`.
+2. **Database immutability & constraints:** Attempt illegal `UPDATE`/`DELETE`/`TRUNCATE` on append-only ledgers, duplicate `(tenant_id, lot_id, stage)` payments, and negative stock via `psql`.
+3. **Live mid-payout chaos crash & duplicate bill block:** Run with `KEDON_CHAOS_CRASH_AFTER_TRANSFER=true`, verify worker dies (`exit 137`) post-transfer/pre-`PAID`, replacement worker replays the exact UTR (`replayed=true`), and `COUNT(PAID) == COUNT(mockbank.transfers)`; then send a duplicate vendor bill and confirm zero double-pay + `DUPLICATE_BILL` leak finding.
+4. **Concurrent fabric oversell & Saga cancellation:** Fire 10–20 simultaneous orders against a known SKU balance; prove zero oversell (`FOR UPDATE` row lock) and prove `POST /orders/{id}/cancel` executes `ReleaseStock` cleanly (and refuses release post-`CONSUME`).
+5. **Live autonomous agents & Company Manager with YOUR OWN data:** Invent your own buyers, garment orders, SKUs, and messy Hinglish WhatsApp breakdowns (e.g. machine breakdown / partial pieces / rework / late ETA). Verify `POST /manage`, `POST /agents/run` (multi-turn `AutonomousAgentWorkflow`, `delegate_to_agent`, CAS `split_lot_cas`/`reassign_lot_cas`, Tier-2 HITL Approve vs. Reject & Replan), `PurchaseWorkflow`, `shared_context`, and `agent_messages`.
+6. **Multi-year durability:** Verify active Temporal Schedules (`:8233`), `FactorySupervisorWorkflow` `ContinueAsNew` + signal draining, dual queues (`kedon-fleet` + `kedon-llm`), and `WorkflowReplayer` determinism.
+7. **Security, fail-closed RBAC & CaMeL taint:** Test empty role / `karigar` / `manager` / `owner` on `/manage` and `/ask`, verify CaMeL `UNTRUSTED_EXTERNAL` taint blocks financial/PO sinks even across 2-hop delegation & `shared_context`, test prompt injection via `/inbox`, and verify scoped `KEDON_AUTH_TOKENS`, HMAC `X-Hub-Signature-256`, `KEDON_ENCRYPTION_KEY` (AES-256-GCM Temporal payloads), and `kedon_app` `FORCE RLS`.
+8. **Load & concurrency benchmarks:** Measure `/dashboard` p50/p95/p99 under 20–50 concurrent clients, 100-request concurrent `/inbox` burst + dedup, multi-order throughput, and multi-worker failover.
+9. **Live Frontend & SSE verification:** Verify `:3000`, `:8080/agents`, `:8080/live`, and `:8080/` load with HTTP 200 and zero console/network errors, `/api/live-stream` and `/agent-stream` stream live updates without HTTP/1.1 connection-pool starvation across multiple open tabs, React Flow agent nodes open the inspector on click, and `/agents` displays chronological turns (`Turn 0..N`) + working inline Tier-2 HITL controls.
+
+---
+
+## Audit Ground Rules
+- **Always invent your own realistic test payloads** (buyers, orders, karigar Hinglish messages, edge-case quantities, adversarial injections) — do not just run `make demo` and stop.
+- **Keep the UI servers running** when you finish so the user can immediately click around and inspect the traces your tests generated.
+- **Give an honest, unbiased engineering verdict:** report concrete pass/fail metrics, any real bugs or races discovered, and genuine architectural bottlenecks for scaling to 500 factories.
+- **Do not modify application code** unless the user explicitly asks you to fix an issue you found.

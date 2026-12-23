@@ -205,7 +205,9 @@ func BuildAgentEvents(
 		})
 	}
 
-	// Interleave HITL approval escalations chronologically by timestamp.
+	// Interleave HITL approval escalations chronologically by timestamp, attaching
+	// each escalation to the turn that actually triggered it (not the session's
+	// final turn count after later replanning turns).
 	for i := range escalations {
 		esc := escalations[i]
 		evType := "tool.approval_requested"
@@ -216,10 +218,11 @@ func BuildAgentEvents(
 			evType = "tool.approval_resolved"
 			title = fmt.Sprintf("Owner %s · %s", strings.ToUpper(esc.Decision), esc.Kind)
 		}
+		escTurn := inferEscalationTurn(turns, esc.CreatedAt, sess.Turns)
 		events = append(events, AgentEvent{
 			Seq:           nextSeq(),
 			Type:          evType,
-			TurnNo:        sess.Turns,
+			TurnNo:        escTurn,
 			Timestamp:     esc.CreatedAt,
 			AgentName:     sess.AgentName,
 			Title:         title,
@@ -283,9 +286,50 @@ func BuildAgentEvents(
 			Status:    "FAILED",
 			Tokens:    sess.TotalTokens,
 		})
+	case "CANCELLED":
+		events = append(events, AgentEvent{
+			Seq:       len(events) + 1,
+			Type:      "session.cancelled",
+			TurnNo:    sess.Turns,
+			Timestamp: sess.UpdatedAt,
+			AgentName: sess.AgentName,
+			Title:     "Session cancelled",
+			Content:   sess.FinalSummary,
+			Status:    "CANCELLED",
+			Tokens:    sess.TotalTokens,
+		})
 	}
 
 	return events
+}
+
+// inferEscalationTurn maps a HITL escalation back to the agent turn that
+// triggered it (the latest turn recorded at or before escAt), rather than
+// stamping it with the session's final turn count after subsequent replanning.
+func inferEscalationTurn(turns []ledger.AgentTurn, escAt time.Time, fallback int) int {
+	if len(turns) == 0 {
+		return fallback
+	}
+	matched := -1
+	for _, t := range turns {
+		if t.TurnNo <= 0 {
+			continue
+		}
+		if !t.CreatedAt.After(escAt) {
+			if t.TurnNo > matched {
+				matched = t.TurnNo
+			}
+		}
+	}
+	if matched > 0 {
+		return matched
+	}
+	for _, t := range turns {
+		if t.TurnNo > 0 {
+			return t.TurnNo
+		}
+	}
+	return fallback
 }
 
 func buildToolEvent(

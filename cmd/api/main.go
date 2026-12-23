@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -93,10 +94,14 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
+		listenURL := "http://" + cfg.HTTPAddr
+		if strings.HasPrefix(cfg.HTTPAddr, ":") {
+			listenURL = "http://localhost" + cfg.HTTPAddr
+		}
 		slog.Info("kedon api + console",
-			"url", "http://localhost"+cfg.HTTPAddr,
+			"url", listenURL,
 			"task_queue", cfg.TaskQueue,
-			"api_auth", cfg.APIKey != "",
+			"api_auth", cfg.RequireAuth || cfg.APIKey != "" || cfg.AuthTokens != "",
 			"webhook_hmac", cfg.WebhookSecret != "",
 			"payload_encryption", cfg.EncryptionKey != "",
 		)

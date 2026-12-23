@@ -1,0 +1,128 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+:root {
+  --bg: #faf9f7;
+  --bg-alt: #f2f1ee;
+  --surface: #ffffff;
+  --surface-tint: #e6e8f5;
+  --line: #deddd8;
+  --line-soft: #efece6;
+  --line-blue: #b9c0f2;
+  --ink: #0e0e10;
+  --ink-2: #55534d;
+  --ink-muted: #6f6b64;
+  --ink-dim: #8a8780;
+  --cobalt: #3347ff;
+  --cobalt-deep: #001399;
+  --cobalt-soft: #8c9bff;
+  --scrollbar-thumb: #c9c6bf;
+  --scrollbar-track: #f2f1ee;
+  color-scheme: light;
+}
+
+html,
+body {
+  background-color: var(--bg);
+  color: var(--ink);
+  min-block-size: 100dvb;
+  overflow-x: clip;
+}
+
+:where(a:any-link, button, input, select, textarea, [tabindex="0"]):focus-visible {
+  outline: 2px solid var(--cobalt);
+  outline-offset: 2px;
+}
+
+.kedon-scroll {
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+@supports not (scrollbar-color: auto) {
+  .kedon-scroll {
+    scrollbar-width: auto;
+  }
+  .kedon-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .kedon-scroll::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 4px;
+  }
+  .kedon-scroll::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* Native <dialog> modal scroll containment */
+dialog.kedon-modal:modal {
+  overscroll-behavior: contain;
+}
+dialog.kedon-modal::backdrop {
+  background: rgba(14, 14, 16, 0.36);
+  backdrop-filter: blur(5px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* React Flow warm-linen light theme */
+.react-flow__node {
+  pointer-events: all !important;
+}
+.react-flow__pane {
+  cursor: grab;
+}
+.react-flow__pane:active {
+  cursor: grabbing;
+}
+.react-flow__controls {
+  background: #ffffff !important;
+  border: 1px solid #deddd8 !important;
+  border-radius: 12px !important;
+  overflow: hidden;
+  box-shadow: 0 4px 16px rgba(14, 14, 16, 0.06) !important;
+}
+.react-flow__controls-button {
+  background: #ffffff !important;
+  border-bottom: 1px solid #efece6 !important;
+  fill: #55534d !important;
+  color: #55534d !important;
+}
+.react-flow__controls-button:hover {
+  background: #f7f7f5 !important;
+  fill: #0e0e10 !important;
+}
+.react-flow__attribution {
+  display: none !important;
+}
+
+@keyframes kedonPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 8px rgba(51, 71, 255, 0.45);
+  }
+  50% {
+    transform: scale(1.25);
+    box-shadow: 0 0 16px rgba(51, 71, 255, 0.65);
+  }
+}
+
+@keyframes edgeDashFlow {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .kedon-dot-live {
+    animation: kedonPulse 3.6s ease-in-out infinite;
+  }
+  .kedon-edge-flow {
+    animation: edgeDashFlow 1.1s linear infinite;
+  }
+}

@@ -14,6 +14,7 @@
   color-scheme:dark;
 }
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 'Geist',system-ui,-apple-system,'Segoe UI',sans-serif}
 :focus-visible{outline:2px solid var(--blue2);outline-offset:2px}
 .skip{position:absolute;left:-9999px}.skip:focus{left:12px;top:12px;z-index:9;background:var(--blue);color:#fff;padding:8px 12px;border-radius:8px}
@@ -39,7 +40,7 @@ main{padding:20px 28px 40px;display:grid;gap:20px}
 @media (max-width:820px){.grid{grid-template-columns:1fr}main{padding:16px}}
 section.panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;min-width:0}
 section.panel+section.panel{margin-top:20px}
-h2{margin:0 0 12px;font-size:12px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted);font-weight:500;display:flex;justify-content:space-between;align-items:center}
+h2{margin:0 0 12px;font-size:12px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted);font-weight:500;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 h2 .count{color:var(--text);font-family:'Geist Mono',monospace}
 h3{margin:0;font-size:15px;font-weight:500}
 ul.plain{list-style:none;margin:0;padding:0}
@@ -71,7 +72,7 @@ button:disabled{opacity:.5;cursor:progress}
 .chip:hover{border-color:var(--blue2);color:var(--text)}
 .ask-out{margin-top:12px;padding:12px 14px;border-radius:12px;background:#09090d;border:1px solid var(--line)}
 .ask-out.err{border-color:#5c2020;color:var(--bad)}
-.ask-ans{font-size:15px;line-height:1.45;margin:0 0 8px}
+.ask-ans{font-size:15px;line-height:1.5;margin:0 0 8px;white-space:pre-wrap}
 .ask-hi{margin:0 0 8px;padding-left:18px;color:var(--muted);font-size:13px}
 .ask-meta{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--dim)}
 .ask-meta b{color:var(--blue2);font-weight:500}
@@ -143,6 +144,7 @@ td.r,th.r{text-align:right}
     </div>
   </div>
   <nav aria-label="Tools" class="links">
+    <a href="/live">Live Stage</a>
     <a href="/agents">Agent Harness UI</a>
     <a href="http://localhost:8233" target="_blank" rel="noopener">Temporal UI ↗</a>
   </nav>
@@ -388,8 +390,14 @@ function renderNeeds(list) {
 
 async function decide(id, decision, group) {
   group.querySelectorAll('button').forEach(b => b.disabled = true);
-  const r = await fetch(`${API}/escalations/${id}/resolve`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ decision }) });
-  if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.error || 'Failed'); group.querySelectorAll('button').forEach(b => b.disabled = false); }
+  const r = await fetch(`${API}/escalations/${id}/resolve`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ decision, sender_role: 'owner' }) });
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    announce(j.error || 'Failed to resolve escalation');
+    const err = h('div', { class: 'status-line', style: 'color:var(--bad);margin-top:6px' }, j.error || 'Failed');
+    group.after(err);
+    group.querySelectorAll('button').forEach(b => b.disabled = false);
+  }
   refresh();
 }
 
@@ -437,7 +445,7 @@ function renderFindings(list, total) {
 }
 
 async function triggerSweep(kind) {
-  await fetch(`${API}/supervisor/trigger`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind }) });
+  await fetch(`${API}/supervisor/trigger`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, sender_role: 'owner' }) });
   setTimeout(refresh, 400);
 }
 
@@ -609,7 +617,7 @@ function attachLiveResultStream(box, wfID, fallbackAgent) {
         writes_executed: s.writes_executed,
         final_answer: s.final_summary || (s.status === 'WAITING_HITL' ? 'Paused for owner approval — click Open in Agent Harness UI to approve or reject.' : `Running turn ${s.turns}…`)
       }, fallbackAgent);
-      if (s.status === 'COMPLETED' || s.status === 'BLOCKED' || s.status === 'FAILED') {
+      if (s.status === 'COMPLETED' || s.status === 'BLOCKED' || s.status === 'FAILED' || s.status === 'CANCELLED') {
         es.close();
         if (askStream === es) askStream = null;
         refresh();
@@ -690,7 +698,7 @@ $('agent-run-form').addEventListener('submit', async e => {
 $('order-form').addEventListener('submit', async e => {
   e.preventDefault();
   const f = e.target, raw = Object.fromEntries(new FormData(f));
-  const body = { ...raw, quantity: +raw.quantity, unit_price_rupees: +raw.unit_price_rupees, due_in_days: +raw.due_in_days };
+  const body = { ...raw, sender_role: 'owner', quantity: +raw.quantity, unit_price_rupees: +raw.unit_price_rupees, due_in_days: +raw.due_in_days };
   const r = await fetch(`${API}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const j = await r.json();
   $('order-status').textContent = r.ok ? `Order ${j.order_code} created. Order agent started.` : (j.error || 'Failed');
@@ -699,6 +707,9 @@ $('order-form').addEventListener('submit', async e => {
 
 refresh();
 setInterval(refresh, 1500);
+const closeAskStream = () => { if (askStream) { askStream.close(); askStream = null; } };
+window.addEventListener('pagehide', closeAskStream);
+window.addEventListener('beforeunload', closeAskStream);
 </script>
 </body>
 </html>

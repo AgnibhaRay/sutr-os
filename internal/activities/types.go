@@ -38,6 +38,12 @@ type EscalateInput struct {
 	DedupeKey  string   `json:"dedupe_key"`
 }
 
+type CancelEscalationInput struct {
+	TenantID     string `json:"tenant_id"`
+	EscalationID string `json:"escalation_id"`
+	Reason       string `json:"reason"`
+}
+
 type NoteInput struct {
 	TenantID  string `json:"tenant_id"`
 	OrderID   string `json:"order_id"`

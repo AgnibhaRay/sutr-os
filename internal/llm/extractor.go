@@ -106,8 +106,8 @@ var (
 var (
 	billWords     = []string{"bill", "invoice", "payment", "bhugtan", "paisa", "paise do", "dues", "बिल"}
 	deliveryWords = []string{"deliver", "received", "receive", "mil gaya", "mil gaye", "pahunch", "reached", "पहुंच"}
-	returnWords   = []string{"wapas", "vapas", "return", "diye", "de diya", "de diye", "aaya", "aa gaya", "aa gaye", "jama", "वापस", "दिए"}
-	issueWords    = []string{"machine kharab", "machine toot", "toot gayi", "broken", "sick", "bimar", "nahi ho payega", "shift kar", "kisi aur ko", "power cut", "problem"}
+	returnWords   = []string{"wapas", "vapas", "return", "diye", "de diya", "de diye", "bhej diya", "bhej diye", "bheja", "aaya", "aa gaya", "aa gaye", "jama", "वापस", "दिए", "भेज दिया"}
+	issueWords    = []string{"machine kharab", "machine toot", "toot gayi", "broken", "sick", "bimar", "nahi ho payega", "nahi ho raha", "nahi ban raha", "ruk gaya", "stuck", "shift kar", "kisi aur ko", "power cut", "problem"}
 	etaWords      = []string{"kal shaam", "kal tak", "parso", "eta", "late hoga", "de paunga", "bhej dunga"}
 )
 

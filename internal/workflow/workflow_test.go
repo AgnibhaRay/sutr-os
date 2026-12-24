@@ -57,6 +57,7 @@ type fakeLedger struct {
 	returned, rejected                    float64
 	chases, transfers, esc, triages, mems atomic.Int32
 	escKinds                              []string
+	cancelledEscs                         []string
 	closedStatus                          string
 	shortValue, rejectValue               int64
 }
@@ -106,6 +107,10 @@ func (f *fakeLedger) mock(env *testsuite.TestWorkflowEnvironment) {
 	env.OnActivity(acts.PublishContext, mock.Anything, mock.Anything).Return(nil)
 	env.OnActivity(acts.PostAgentMessage, mock.Anything, mock.Anything).Return(nil)
 	env.OnActivity(acts.ReassignLotKarigar, mock.Anything, mock.Anything).Return(nil)
+	env.OnActivity(acts.CancelEscalation, mock.Anything, mock.Anything).Return(func(_ context.Context, in activities.CancelEscalationInput) error {
+		f.cancelledEscs = append(f.cancelledEscs, in.EscalationID)
+		return nil
+	}).Maybe()
 }
 
 func TestLot_HappyPathIsFullyAutonomous(t *testing.T) {

@@ -403,6 +403,73 @@ func TestDDQ12_OmittedToolCallIDNeverCollidesAcrossGoals(t *testing.T) {
 	require.NotEqual(t, k1, k3, "distinct call indices in same turn must not collide")
 }
 
+// Live-testing regression: when a late lot spawns an overdue ops child agent that
+// parks waiting for an owner tap (escalate_to_owner), an incoming SignalLotReturn
+// MUST preempt & cancel the stale ops child workflow, close the escalation as
+// superseded, pay the karigar, and complete the lot with ZERO human tap.
+func TestLotWorkflow_LateReturnPreemptsParkedOpsEscalation(t *testing.T) {
+	env, f := newEnv(t), &fakeLedger{}
+	f.mock(env)
+
+	var sawWaitingHITL, sawCancelledSession atomic.Bool
+
+	env.OnActivity(acts.LoadAgentContext, mock.Anything, mock.Anything).Return(activities.LoadedContext{
+		Policy:        domain.DefaultPolicy(),
+		ContextPrompt: "test ops context",
+	}, nil)
+	env.OnActivity(acts.RecordAgentTurn, mock.Anything, mock.Anything).Return(nil).Maybe()
+	env.OnActivity(acts.UpdateAgentSession, mock.Anything, mock.Anything).Return(func(_ context.Context, s ledger.AgentSession) error {
+		switch s.Status {
+		case "WAITING_HITL":
+			sawWaitingHITL.Store(true)
+		case "CANCELLED":
+			sawCancelledSession.Store(true)
+		}
+		return nil
+	})
+	env.OnActivity(acts.ReasonOneTurn, mock.Anything, mock.Anything).Return(agent.TurnResponse{
+		ToolCalls: []agent.ToolCall{{
+			ID:   "tc-esc-1",
+			Name: "escalate_to_owner",
+			Args: map[string]any{
+				"question": "No backup karigar registered — how should we proceed?",
+				"options":  []any{"Wait for karigar", "Close short"},
+			},
+		}},
+		Usage: agent.Usage{PromptTokens: 200, CompletionTokens: 40, TotalTokens: 240},
+	}, nil)
+	env.OnActivity(acts.EvaluateToolPolicy, mock.Anything, mock.Anything).Return(policy.Verdict{
+		Decision:      policy.VerdictAllow,
+		EffectiveTier: policy.Tier1AutoWrite,
+	}, nil)
+
+	// Lot goes overdue at day 7, chases at day 7 & day 8, spawns overdue ops child at day 9
+	// which parks in WAITING_HITL on escalate_to_owner. At day 10 (with ZERO owner tap),
+	// Rafiq delivers all 100 kurtas.
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalLotReturn, domain.LotReturn{
+			IdempotencyKey: "late-delivery-1",
+			LotCode:        "M0052",
+			ReturnedUnits:  100,
+			Confidence:     0.99,
+			Source:         "whatsapp_text",
+		})
+	}, 10*day)
+
+	env.ExecuteWorkflow(LotWorkflow, lotInput())
+	require.NoError(t, env.GetWorkflowError())
+
+	var res LotResult
+	require.NoError(t, env.GetWorkflowResult(&res))
+	require.Equal(t, domain.LotCompleted, res.Status)
+	require.Equal(t, 100, res.PiecesOut)
+	require.Greater(t, res.PaidPaise, int64(0))
+	require.Equal(t, int32(1), f.transfers.Load(), "karigar must be paid immediately upon late return")
+	require.True(t, sawWaitingHITL.Load(), "escalate_to_owner must persist WAITING_HITL status")
+	require.Contains(t, f.cancelledEscs, "esc-agent_escalation", "preempted escalation must be marked superseded")
+	require.True(t, sawCancelledSession.Load(), "preempted ops session must be marked CANCELLED")
+}
+
 func workflowIsContinueAsNew(err error) bool {
 	if err == nil {
 		return false

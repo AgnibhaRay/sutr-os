@@ -292,11 +292,7 @@ wait:
 			var triageCtx any
 			recoveredAutonomously := false
 			if workflow.GetVersion(ctx, "lot-autonomous-ops-v3", workflow.DefaultVersion, 1) >= 1 {
-				opsCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
-					WorkflowID: fmt.Sprintf("agent:%s:ops:late:%s:%d", in.TenantID, l.LotID, lateRound),
-				})
-				var opsRes AgentMissionResult
-				opsErr := workflow.ExecuteChildWorkflow(opsCtx, AutonomousAgentWorkflow, AgentMissionInput{
+				opsIn := AgentMissionInput{
 					TenantID:  in.TenantID,
 					AgentName: domain.AgentOps,
 					Goal: fmt.Sprintf("Lot %s (%s stage, role=%s) with %s is overdue after %d reminders (%s returned of %s issued). Call get_lot, list_karigars(role=%q), and recall_memories. If a healthy backup karigar within rework cap is available, autonomously reassign_lot_cas or split_lot_cas; otherwise explain why owner intervention is required.",
@@ -305,7 +301,44 @@ wait:
 					SenderRole: "system",
 					ThreadID:   "lot:" + l.LotCode,
 					TaintLevel: policy.TaintTrusted,
-				}).Get(ctx, &opsRes)
+				}
+				wfID := fmt.Sprintf("agent:%s:ops:late:%s:%d", in.TenantID, l.LotID, lateRound)
+				var opsRes AgentMissionResult
+				var opsErr error
+				if workflow.GetVersion(ctx, "lot-ops-preempt-on-return", workflow.DefaultVersion, 1) >= 1 {
+					// Never let an overdue ops investigation / owner escalation block a
+					// real fabric return arriving from the karigar: race opsFut against
+					// SignalLotReturn and cancel the stale ops child immediately on return.
+					opsCancelCtx, cancelOps := workflow.WithCancel(ctx)
+					opsCtx := workflow.WithChildOptions(opsCancelCtx, workflow.ChildWorkflowOptions{WorkflowID: wfID})
+					opsFut := workflow.ExecuteChildWorkflow(opsCtx, AutonomousAgentWorkflow, opsIn)
+					var preemptRet *domain.LotReturn
+					opsDone := false
+					opsSel := workflow.NewSelector(ctx)
+					opsSel.AddFuture(opsFut, func(f workflow.Future) {
+						opsErr = f.Get(ctx, &opsRes)
+						opsDone = true
+					})
+					opsSel.AddReceive(returns, func(c workflow.ReceiveChannel, _ bool) {
+						var r domain.LotReturn
+						c.Receive(ctx, &r)
+						preemptRet = &r
+					})
+					opsSel.Select(ctx)
+					if preemptRet != nil && !opsDone {
+						cancelOps()
+						if err := applyReturn(*preemptRet); err != nil {
+							return LotResult{}, err
+						}
+						chasesThisRound = 0
+						deadline = workflow.Now(ctx).Add(p.Day())
+						continue wait
+					}
+					cancelOps()
+				} else {
+					opsCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{WorkflowID: wfID})
+					opsErr = workflow.ExecuteChildWorkflow(opsCtx, AutonomousAgentWorkflow, opsIn).Get(ctx, &opsRes)
+				}
 				if opsErr == nil && opsRes.Status == "COMPLETED" {
 					triageCtx = opsRes
 					if opsRes.WritesExecuted > 0 {

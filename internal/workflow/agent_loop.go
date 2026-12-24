@@ -467,6 +467,18 @@ func runAutonomousMission(
 					DedupeKey: "hitl:" + idemKey,
 				}, &st.WaitingOn)
 				if err != nil {
+					if ctx.Err() != nil && workflow.GetVersion(ctx, "agent-hitl-cancel-persist", workflow.DefaultVersion, 1) >= 1 {
+						st.Status = "CANCELLED"
+						dctx, _ := workflow.NewDisconnectedContext(ctx)
+						_ = saveSession(dctx, ledger.AgentSession{
+							WorkflowID: wfID, TenantID: in.TenantID, AgentName: in.AgentName, Goal: ev.Goal,
+							SenderRole: ev.SenderRole, ThreadID: ev.ThreadID, ParentWorkflowID: in.ParentWorkflowID,
+							DelegationDepth: in.DelegationDepth, TaintLevel: ev.TaintLevel, Status: "CANCELLED",
+							Turns: turn, PromptTokens: promptToks, CompletionTokens: compToks, TotalTokens: totalToks,
+							WritesExecuted: writesExecuted, HITLApprovals: hitlApprovals, RollingSummary: rollingSummary,
+							FinalSummary: "Cancelled while awaiting owner approval (superseded by live floor update).",
+						})
+					}
 					return AgentMissionResult{}, err
 				}
 				st.Status = "RUNNING"
@@ -567,11 +579,32 @@ func runAutonomousMission(
 						opts = []string{domain.DecisionApprove, domain.DecisionReject}
 					}
 					st.Status = "WAITING_HITL"
+					if workflow.GetVersion(ctx, "agent-escalate-persist-hitl", workflow.DefaultVersion, 1) >= 1 {
+						_ = saveSession(ctx, ledger.AgentSession{
+							WorkflowID: wfID, TenantID: in.TenantID, AgentName: in.AgentName, Goal: ev.Goal,
+							SenderRole: ev.SenderRole, ThreadID: ev.ThreadID, ParentWorkflowID: in.ParentWorkflowID,
+							DelegationDepth: in.DelegationDepth, TaintLevel: ev.TaintLevel, Status: "WAITING_HITL",
+							Turns: turn, PromptTokens: promptToks, CompletionTokens: compToks, TotalTokens: totalToks,
+							WritesExecuted: writesExecuted, HITLApprovals: hitlApprovals, RollingSummary: rollingSummary,
+						})
+					}
 					dec, err := askOwner(ctx, loaded.Policy, activities.EscalateInput{
 						TenantID: in.TenantID, Agent: in.AgentName, Kind: "agent_escalation",
 						Question: q, Options: opts, DedupeKey: "agent-esc:" + idemKey,
 					}, &st.WaitingOn)
 					if err != nil {
+						if ctx.Err() != nil && workflow.GetVersion(ctx, "agent-hitl-cancel-persist", workflow.DefaultVersion, 1) >= 1 {
+							st.Status = "CANCELLED"
+							dctx, _ := workflow.NewDisconnectedContext(ctx)
+							_ = saveSession(dctx, ledger.AgentSession{
+								WorkflowID: wfID, TenantID: in.TenantID, AgentName: in.AgentName, Goal: ev.Goal,
+								SenderRole: ev.SenderRole, ThreadID: ev.ThreadID, ParentWorkflowID: in.ParentWorkflowID,
+								DelegationDepth: in.DelegationDepth, TaintLevel: ev.TaintLevel, Status: "CANCELLED",
+								Turns: turn, PromptTokens: promptToks, CompletionTokens: compToks, TotalTokens: totalToks,
+								WritesExecuted: writesExecuted, HITLApprovals: hitlApprovals, RollingSummary: rollingSummary,
+								FinalSummary: "Cancelled while awaiting owner decision (superseded by live floor update).",
+							})
+						}
 						return AgentMissionResult{}, err
 					}
 					st.Status = "RUNNING"

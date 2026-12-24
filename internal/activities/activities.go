@@ -102,6 +102,24 @@ func (a *Activities) Escalate(ctx context.Context, in EscalateInput) (string, er
 		Body: fmt.Sprintf("%s ji, Kedon needs one tap from you: %s [%s]", t.OwnerName, in.Question, strings.Join(in.Options, " / "))})
 }
 
+// CancelEscalation marks an open escalation as superseded when its waiting
+// workflow is cancelled (e.g., a late karigar delivered the fabric before the
+// owner needed to tap). Already-resolved escalations are a clean no-op.
+func (a *Activities) CancelEscalation(ctx context.Context, in CancelEscalationInput) error {
+	if in.EscalationID == "" {
+		return nil
+	}
+	reason := in.Reason
+	if reason == "" {
+		reason = "superseded by live workflow update"
+	}
+	err := a.Store.ResolveEscalation(ctx, in.TenantID, in.EscalationID, "superseded", reason)
+	if errors.Is(err, ledger.ErrAlreadyResolved) {
+		return nil
+	}
+	return err
+}
+
 // Note records an agent decision and optionally sends a message.
 func (a *Activities) Note(ctx context.Context, in NoteInput) error {
 	if err := a.Store.RecordEvent(ctx, ledger.Event{TenantID: in.TenantID, OrderID: in.OrderID, Agent: in.Agent,

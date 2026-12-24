@@ -170,6 +170,14 @@ func askOwner(ctx workflow.Context, p domain.Policy, in activities.EscalateInput
 		sel.Select(ctx)
 		cancel()
 		if ctx.Err() != nil {
+			if workflow.GetVersion(ctx, "ask-owner-cancel-cleanup", workflow.DefaultVersion, 1) >= 1 {
+				dctx, _ := workflow.NewDisconnectedContext(ctx)
+				_ = workflow.ExecuteActivity(withBusOptions(dctx), acts.CancelEscalation, activities.CancelEscalationInput{
+					TenantID:     in.TenantID,
+					EscalationID: escID,
+					Reason:       "superseded by live workflow cancellation/update",
+				}).Get(dctx, nil)
+			}
 			return domain.OwnerDecision{}, ctx.Err()
 		}
 		if got {

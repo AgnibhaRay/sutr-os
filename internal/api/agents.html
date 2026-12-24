@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Agent Harness · Kedon Session UI</title>
+<title>Agent Harness · Sutr Session UI</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
@@ -495,7 +495,7 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
     <span class="pulse-dot" id="sse-dot" aria-hidden="true"></span>
     <div>
       <div class="brand-title">
-        <span>kedon</span>
+        <span>sutr</span>
         <span class="badge-exp">Agent Harness</span>
       </div>
       <div class="tenant-sub mono" id="tenant-label">Connecting to AgentEvents stream…</div>
@@ -774,7 +774,7 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
 
   function updateTenantHeader() {
     const label = document.getElementById('tenant-label');
-    const parts = [state.tenantName || 'Kedon Factory'];
+    const parts = [state.tenantName || 'Sutr Factory'];
     if (state.usage && state.autonomy) {
       parts.push(`Daily tokens: ${fmtNum(state.usage.tokens_used)} / ${fmtNum(state.autonomy.daily_token_budget)}`);
     }
@@ -835,7 +835,7 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
       if (prevSig === nextSig) return;
       state.bundle = bundle;
       document.getElementById('sync-time').textContent = `synced ${clockTime(new Date().toISOString())}`;
-      document.title = `${bundle.session.agent_name} · Agent Harness · Kedon`;
+      document.title = `${bundle.session.agent_name} · Agent Harness · Sutr`;
       renderStage();
       renderInspector();
       if (sameSession && bundle.events.length > prevCount) {
@@ -1302,7 +1302,7 @@ dialog.launch-dialog::backdrop{background:rgba(3,4,8,.74);backdrop-filter:blur(4
     }
     return el('div', { style: 'padding:28px' },
       el('section', { class: 'empty-stage' },
-        el('h1', { style: 'margin:0;font-size:20px', text: 'Kedon Agent Harness · Live Session UI' }),
+        el('h1', { style: 'margin:0;font-size:20px', text: 'Sutr Agent Harness · Live Session UI' }),
         el('p', { style: 'margin:0;color:var(--muted)', text: 'Watch durable Temporal autonomous agents reason turn-by-turn, invoke governed read/write tools, spawn child sub-agents, enforce CaMeL taint boundaries, and pause mid-turn for human tool approval.' }),
         el('div', { class: 'kv-label', text: 'Launch a Live Scenario' }),
         presetsWrap

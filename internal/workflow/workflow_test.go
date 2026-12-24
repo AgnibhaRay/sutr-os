@@ -12,11 +12,11 @@ import (
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/activities"
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
-	"github.com/AryaMajumder38/kedon-agent/internal/bank"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/activities"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/bank"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 )
 
 // These tests run weeks of factory time in milliseconds: Temporal's test

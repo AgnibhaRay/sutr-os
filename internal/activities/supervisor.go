@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 )
 
 // TriageInput asks the bounded Exception Triage Agent to investigate a late lot.

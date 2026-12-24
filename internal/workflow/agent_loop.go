@@ -9,12 +9,12 @@ import (
 
 	"go.temporal.io/sdk/workflow"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/activities"
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/policy"
-	"github.com/AryaMajumder38/kedon-agent/internal/tools"
+	"github.com/AryaMajumder38/sutr-os/internal/activities"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/policy"
+	"github.com/AryaMajumder38/sutr-os/internal/tools"
 )
 
 // ManagerAgentWorkflowID is the deterministic workflow ID for a factory's
@@ -85,10 +85,10 @@ type AgentLiveState struct {
 	timeline
 }
 
-// AutonomousAgentWorkflow is Kedon's durable ReAct Agent Runtime on Temporal.
+// AutonomousAgentWorkflow is Sutr's durable ReAct Agent Runtime on Temporal.
 //
 // Key production guarantees:
-//   - Think (ReasonOneTurn on kedon-llm) and Act (ExecuteGovernedTool on kedon-fleet)
+//   - Think (ReasonOneTurn on sutr-llm) and Act (ExecuteGovernedTool on sutr-fleet)
 //     are separate Temporal Activities so crashes never re-call the LLM or double-write.
 //   - Every tool call passes through deterministic PolicyEngine (4 risk tiers,
 //     CaMeL taint tracking, schema bounds, loop detection, delegation DAG checks).
@@ -318,7 +318,7 @@ func runAutonomousMission(
 		}
 		st.Turn = turn
 
-		// 2. THINK: Strictly ONE LLM call on the rate-limited kedon-llm queue.
+		// 2. THINK: Strictly ONE LLM call on the rate-limited sutr-llm queue.
 		// Temporal caches this TurnResponse + exact tool_call_ids in Event History.
 		var resp agent.TurnResponse
 		if err := workflow.ExecuteActivity(withLLMOptions(ctx, in.TenantID), acts.ReasonOneTurn, activities.ReasonOneTurnInput{

@@ -1,5 +1,5 @@
 // Command sim plays the outside world — karigars, a dye house, a buyer — by
-// sending WhatsApp-style Hinglish messages to Kedon's public inbox API. It
+// sending WhatsApp-style Hinglish messages to Sutr's public inbox API. It
 // never touches the database or Temporal: it is a pure black-box test of the
 // fleet, and it misbehaves the way real factories do.
 //
@@ -57,7 +57,7 @@ type dashboard struct {
 }
 
 var (
-	apiURL = flag.String("api", "http://127.0.0.1:8080", "Kedon API base URL")
+	apiURL = flag.String("api", "http://127.0.0.1:8080", "Sutr API base URL")
 	tenant = flag.String("tenant", "11111111-1111-1111-1111-111111111111", "tenant ID")
 	place  = flag.Bool("order", false, "place a demo order (200 kurtas for Sohan Exports) on start")
 	speed  = flag.Float64("reply-at", 0.55, "karigars reply at this fraction of the SLA")
@@ -138,7 +138,7 @@ func act(o order, l lot, seen time.Time, day time.Duration, sent map[string]bool
 }
 
 // say posts to the inbox. Message IDs are deterministic, so restarting the
-// simulator re-sends nothing new: Kedon dedupes on external_id.
+// simulator re-sends nothing new: Sutr dedupes on external_id.
 func say(id, sender, text string) {
 	log.Printf("📱 %s: %s", sender, text)
 	post("/inbox", map[string]string{"external_id": "sim-" + id, "sender": sender, "text": text})

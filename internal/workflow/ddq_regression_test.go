@@ -11,13 +11,13 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/sdk/temporal"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/activities"
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
-	"github.com/AryaMajumder38/kedon-agent/internal/bank"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/policy"
-	"github.com/AryaMajumder38/kedon-agent/internal/tools"
+	"github.com/AryaMajumder38/sutr-os/internal/activities"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/bank"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/policy"
+	"github.com/AryaMajumder38/sutr-os/internal/tools"
 )
 
 // DDQ Finding #1: cancelling a PaymentWorkflow after ExecuteTransfer runs MUST NOT

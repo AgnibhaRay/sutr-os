@@ -9,11 +9,11 @@ import (
 
 	"go.temporal.io/sdk/temporal"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/policy"
-	"github.com/AryaMajumder38/kedon-agent/internal/tools"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/policy"
+	"github.com/AryaMajumder38/sutr-os/internal/tools"
 )
 
 // LoadContextInput prepares a turn's fresh Postgres snapshot + masked history.
@@ -117,7 +117,7 @@ func (a *Activities) LoadAgentContext(ctx context.Context, in LoadContextInput) 
 	}, nil
 }
 
-// ReasonOneTurnInput invokes strictly ONE LLM reasoning step on kedon-llm.
+// ReasonOneTurnInput invokes strictly ONE LLM reasoning step on sutr-llm.
 type ReasonOneTurnInput struct {
 	TenantID      string          `json:"tenant_id"`
 	WorkflowID    string          `json:"workflow_id"`

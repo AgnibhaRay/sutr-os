@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 )
 
 // LiveOrchestrationSnapshot unifies operational factory state, autonomous agent

@@ -6,9 +6,9 @@ package activities
 import (
 	"time"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/llm"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/llm"
 )
 
 type AssessInput struct {

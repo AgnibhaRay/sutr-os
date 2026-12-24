@@ -12,9 +12,9 @@ import (
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/activities"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/activities"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 )
 
 func TestLot_CancelExitsCleanlyWithoutSpinLoop(t *testing.T) {

@@ -13,11 +13,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/policy"
-	"github.com/AryaMajumder38/kedon-agent/internal/tools"
-	"github.com/AryaMajumder38/kedon-agent/internal/workflow"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/policy"
+	"github.com/AryaMajumder38/sutr-os/internal/tools"
+	"github.com/AryaMajumder38/sutr-os/internal/workflow"
 )
 
 // AgentEvent is one structured event in the Agent Harness Session UI stream,

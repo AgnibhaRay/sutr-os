@@ -1,6 +1,6 @@
 import type { NextConfig } from "next";
 
-const GO_API_ORIGIN = process.env.KEDON_API_URL || "http://127.0.0.1:8080";
+const GO_API_ORIGIN = process.env.SUTR_API_URL || "http://127.0.0.1:8080";
 
 const nextConfig: NextConfig = {
   async rewrites() {

@@ -1,4 +1,4 @@
-module github.com/AryaMajumder38/kedon-agent
+module github.com/AryaMajumder38/sutr-os
 
 go 1.27.4
 

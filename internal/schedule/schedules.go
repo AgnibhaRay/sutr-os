@@ -15,9 +15,9 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/policy"
-	"github.com/AryaMajumder38/kedon-agent/internal/workflow"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/policy"
+	"github.com/AryaMajumder38/sutr-os/internal/workflow"
 )
 
 type spec struct {
@@ -69,7 +69,7 @@ func EnsureFactoryAutonomousLoops(ctx context.Context, c client.Client, taskQueu
 	// 2. Ensure all 4 proactive Temporal Schedules exist with Overlap=SKIP + Jitter.
 	sc := c.ScheduleClient()
 	for _, s := range defaultSpecs {
-		id := fmt.Sprintf("kedon-%s-%s", s.kind, tenantID)
+		id := fmt.Sprintf("sutr-%s-%s", s.kind, tenantID)
 		schedSpec := client.ScheduleSpec{
 			TimeZoneName: "Asia/Kolkata",
 		}

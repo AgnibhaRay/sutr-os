@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/llm"
+	"github.com/AryaMajumder38/sutr-os/internal/llm"
 )
 
 // ErrMaxStepsExceeded stops runaway LLM loops cleanly.

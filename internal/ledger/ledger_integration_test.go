@@ -12,9 +12,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/bank"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/bank"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 )
 
 // Integration tests against the real Postgres from docker-compose.
@@ -26,7 +26,7 @@ func openStore(t *testing.T) *ledger.Store {
 	t.Helper()
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
-		url = "postgres://kedon:kedon@127.0.0.1:5433/kedon?sslmode=disable"
+		url = "postgres://sutr:sutr@127.0.0.1:5433/sutr?sslmode=disable"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -648,7 +648,7 @@ func TestDDQ5_SharedContextAndMemoriesPersistTaintLevel(t *testing.T) {
 	}
 }
 
-// DDQ Finding #6: non-superuser kedon_app role (NOBYPASSRLS) with FORCE ROW LEVEL
+// DDQ Finding #6: non-superuser sutr_app role (NOBYPASSRLS) with FORCE ROW LEVEL
 // SECURITY must strictly isolate Tenant A from Tenant B on BOTH reads and writes,
 // and fail closed (0 rows) when app.tenant_id is unset.
 func TestDDQ6_NonSuperuserAppRoleEnforcesStrictRLSIsolation(t *testing.T) {
@@ -674,11 +674,11 @@ func TestDDQ6_NonSuperuserAppRoleEnforcesStrictRLSIsolation(t *testing.T) {
 
 	appURL := os.Getenv("DATABASE_APP_URL")
 	if appURL == "" {
-		appURL = "postgres://kedon_app:kedon_app@127.0.0.1:5433/kedon?sslmode=disable"
+		appURL = "postgres://sutr_app:sutr_app@127.0.0.1:5433/sutr?sslmode=disable"
 	}
 	appStore, err := ledger.Open(ctx, appURL)
 	if err != nil {
-		t.Fatalf("connect as NOBYPASSRLS role kedon_app: %v", err)
+		t.Fatalf("connect as NOBYPASSRLS role sutr_app: %v", err)
 	}
 	defer appStore.Close()
 
@@ -688,7 +688,7 @@ func TestDDQ6_NonSuperuserAppRoleEnforcesStrictRLSIsolation(t *testing.T) {
 		t.Fatalf("unguarded select: %v", err)
 	}
 	if unguardedCount != 0 {
-		t.Fatalf("kedon_app with empty app.tenant_id must see 0 rows, got %d", unguardedCount)
+		t.Fatalf("sutr_app with empty app.tenant_id must see 0 rows, got %d", unguardedCount)
 	}
 
 	// 2. With app.tenant_id = demoTenant (Tenant A) -> Tenant B's order MUST NOT be visible!

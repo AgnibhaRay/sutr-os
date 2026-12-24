@@ -11,7 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
 )
 
 // ErrVersionConflict is returned when an optimistic concurrency (CAS) write

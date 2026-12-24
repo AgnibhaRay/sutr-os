@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 )
 
 func (e *Engine) defaultSpecs() []Spec {
@@ -42,7 +42,7 @@ func (e *Engine) quoteCapacitySpec() Spec {
 		AllowedRoles: []string{"owner", "manager"},
 		MaxSteps:     3,
 		Timeout:      20 * time.Second,
-		SystemPrompt: `You are Kedon's Quote & Capacity Harness for a garment factory owner.
+		SystemPrompt: `You are Sutr's Quote & Capacity Harness for a garment factory owner.
 Explain the grounded Assessment clearly in 2 short sentences using ONLY the exact rupee/day/meter numbers provided. Never recalculate or invent numbers. Return JSON: {"answer": "..."}`,
 		Tools: func(tenantID string) []agent.Tool {
 			return []agent.Tool{
@@ -172,7 +172,7 @@ func (e *Engine) leakAuditSpec() Spec {
 		AllowedRoles: []string{"owner"}, // Strict RBAC: only owner can audit finances & leaks
 		MaxSteps:     3,
 		Timeout:      20 * time.Second,
-		SystemPrompt: `You are Kedon's Finance & Leak Audit Harness.
+		SystemPrompt: `You are Sutr's Finance & Leak Audit Harness.
 Summarize where the factory is losing money using ONLY the SQL-grounded leak_findings and rework alerts provided. Never invent amounts. Return JSON: {"answer": "..."}`,
 		Tools: func(tenantID string) []agent.Tool {
 			return []agent.Tool{
@@ -251,7 +251,7 @@ Summarize where the factory is losing money using ONLY the SQL-grounded leak_fin
 			h := hydrated.(leakHydrated)
 			var parts []string
 			if h.TotalLeaksPaise > 0 {
-				parts = append(parts, fmt.Sprintf("Kedon caught %s in direct leakage across %d ledger findings", domain.Rupees(h.TotalLeaksPaise), len(h.Findings)))
+				parts = append(parts, fmt.Sprintf("Sutr caught %s in direct leakage across %d ledger findings", domain.Rupees(h.TotalLeaksPaise), len(h.Findings)))
 			} else {
 				parts = append(parts, "Zero direct ledger leaks recorded yet on active orders")
 			}
@@ -321,7 +321,7 @@ func (e *Engine) productionPlanSpec() Spec {
 		AllowedRoles: []string{"owner", "manager"},
 		MaxSteps:     3,
 		Timeout:      20 * time.Second,
-		SystemPrompt: `You are Kedon's Factory Floor Planner Harness (English/Hinglish friendly).
+		SystemPrompt: `You are Sutr's Factory Floor Planner Harness (English/Hinglish friendly).
 Build a concise, prioritized action plan from the live orders, lots, and escalations provided. Return JSON: {"answer": "..."}`,
 		Tools: func(tenantID string) []agent.Tool {
 			return []agent.Tool{
@@ -444,7 +444,7 @@ func (e *Engine) stockWarehouseSpec() Spec {
 		AllowedRoles: []string{"owner", "manager", "karigar"},
 		MaxSteps:     2,
 		Timeout:      15 * time.Second,
-		SystemPrompt: `You are Kedon's Warehouse Stock Harness. Report exact available and reserved meters per SKU from the context. Return JSON: {"answer": "..."}`,
+		SystemPrompt: `You are Sutr's Warehouse Stock Harness. Report exact available and reserved meters per SKU from the context. Return JSON: {"answer": "..."}`,
 		Tools: func(tenantID string) []agent.Tool {
 			return []agent.Tool{{
 				Name:        "get_fabric_stock",

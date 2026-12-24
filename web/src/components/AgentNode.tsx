@@ -70,7 +70,7 @@ export function AgentNode({ data }: NodeProps<AgentFlowNode>) {
             className={[
               "inline-block h-2 w-2 shrink-0 rounded-full",
               data.active || data.needsTap || data.flashing
-                ? "bg-[#3347FF] kedon-dot-live"
+                ? "bg-[#3347FF] sutr-dot-live"
                 : "bg-[#CFC7B5]",
             ].join(" ")}
             aria-hidden="true"

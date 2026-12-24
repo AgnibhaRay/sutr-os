@@ -13,7 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Kedon · Talk to your factory.",
+  title: "Sutr · Talk to your factory.",
   description:
     "Live autonomous multi-agent operating system for garment manufacturing — built on Go, Temporal, Policy/CaMeL guardrails, and PostgreSQL.",
 };

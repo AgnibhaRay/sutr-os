@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
 )
 
 func TestPolicyEngine_SelfCorrectionOnRoleAndRework(t *testing.T) {

@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
 )
 
 func TestClassifyIntent_EnglishHinglishAndHindi(t *testing.T) {

@@ -28,14 +28,14 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/activities"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/harness"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/manager"
-	"github.com/AryaMajumder38/kedon-agent/internal/policy"
-	"github.com/AryaMajumder38/kedon-agent/internal/tools"
-	"github.com/AryaMajumder38/kedon-agent/internal/workflow"
+	"github.com/AryaMajumder38/sutr-os/internal/activities"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/harness"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/manager"
+	"github.com/AryaMajumder38/sutr-os/internal/policy"
+	"github.com/AryaMajumder38/sutr-os/internal/tools"
+	"github.com/AryaMajumder38/sutr-os/internal/workflow"
 )
 
 //go:embed console.html agents.html live.html
@@ -52,7 +52,7 @@ type AuthPrincipal struct {
 
 type authCtxKey struct{}
 
-// ParseAuthTokens parses KEDON_AUTH_TOKENS ("tok1:tenantUUID:owner,tok2:*:manager").
+// ParseAuthTokens parses SUTR_AUTH_TOKENS ("tok1:tenantUUID:owner,tok2:*:manager").
 func ParseAuthTokens(raw string) map[string]AuthPrincipal {
 	out := map[string]AuthPrincipal{}
 	for _, entry := range strings.Split(raw, ",") {
@@ -229,7 +229,7 @@ func (s *Server) requireStaff(w http.ResponseWriter, r *http.Request, bodyRole s
 	}
 	role := strings.ToLower(strings.TrimSpace(bodyRole))
 	if role == "" {
-		role = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Kedon-Role")))
+		role = strings.ToLower(strings.TrimSpace(r.Header.Get("X-Sutr-Role")))
 	}
 	if role != "" && role != "owner" && role != "manager" {
 		writeErr(w, 403, fmt.Sprintf("role %q is not authorized for this operation", role))

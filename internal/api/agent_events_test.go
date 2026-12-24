@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/policy"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/policy"
 )
 
 func TestBuildAgentEvents_FullLifecycle(t *testing.T) {
@@ -161,7 +161,7 @@ func TestAgentsHTML_SecurityHeadersAndNoInnerHTML(t *testing.T) {
 func TestAgentHarness_LivePostgresEndpointsAndSSE(t *testing.T) {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
-		dsn = "postgres://kedon:kedon@127.0.0.1:5433/kedon?sslmode=disable"
+		dsn = "postgres://sutr:sutr@127.0.0.1:5433/sutr?sslmode=disable"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

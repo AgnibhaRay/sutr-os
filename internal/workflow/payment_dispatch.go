@@ -6,10 +6,10 @@ import (
 
 	"go.temporal.io/sdk/workflow"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/activities"
-	"github.com/AryaMajumder38/kedon-agent/internal/bank"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/activities"
+	"github.com/AryaMajumder38/sutr-os/internal/bank"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 )
 
 // Payment outcomes.
@@ -103,7 +103,7 @@ func PaymentWorkflow(ctx workflow.Context, in PaymentInput) (PaymentResult, erro
 	if rr.Status == ledger.PayNeedsApproval {
 		why := fmt.Sprintf("above your auto-pay limit of %s", domain.Rupees(in.Policy.AutoPayLimitPaise))
 		if req.Source == "vendor_bill" {
-			why = "it's a bill Kedon didn't compute itself"
+			why = "it's a bill Sutr didn't compute itself"
 		}
 		d, err := askOwner(ctx, in.Policy, activities.EscalateInput{
 			TenantID: req.TenantID, OrderID: req.OrderID, Agent: domain.AgentFinance, Kind: "payment_approval",
@@ -137,7 +137,7 @@ func PaymentWorkflow(ctx workflow.Context, in PaymentInput) (PaymentResult, erro
 	if err := workflow.ExecuteActivity(withMoneyOptions(discCtx, req.TenantID), acts.ExecuteTransfer, activities.TransferInput{
 		TenantID: req.TenantID, PaymentID: rr.PaymentID, IdempotencyKey: req.IdempotencyKey,
 		Beneficiary: req.KarigarName, AmountPaise: req.AmountPaise,
-		Narration: fmt.Sprintf("Kedon %s %s", req.LotCode, req.Stage),
+		Narration: fmt.Sprintf("Sutr %s %s", req.LotCode, req.Stage),
 	}).Get(discCtx, &tr); err != nil {
 		return PaymentResult{}, err
 	}

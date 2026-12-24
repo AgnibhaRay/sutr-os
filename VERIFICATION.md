@@ -1,12 +1,12 @@
 # Independent Verification & Performance Audit Guide
 
-This document is written for an engineer or coding agent (e.g., Claude Code) reviewing `kedon-agent` independently. **Do not take any claim in `README.md` on faith** — use this guide to understand the architecture, feed your own test data, stress-test concurrency, durability, orchestration, security, and performance, and report an honest pass/fail assessment including any bugs or bottlenecks you uncover.
+This document is written for an engineer or coding agent (e.g., Claude Code) reviewing `sutr-os` independently. **Do not take any claim in `README.md` on faith** — use this guide to understand the architecture, feed your own test data, stress-test concurrency, durability, orchestration, security, and performance, and report an honest pass/fail assessment including any bugs or bottlenecks you uncover.
 
 ---
 
 ## 1. What This Application Is
 
-`kedon-agent` is a **Go + Temporal + PostgreSQL** backend for an autonomous multi-agent operating system modeled after a garment manufacturing factory ([Kedon](https://heykedon.com/)).
+`sutr-os` is a **Go + Temporal + PostgreSQL** backend for an autonomous multi-agent operating system for garment manufacturing factories.
 
 ### Core Architectural Thesis
 1. **Deterministic ledger & rules, probabilistic I/O:** Money math, karigar assignment, short-return detection, fabric stock locking, and payouts are pure Go + PostgreSQL — never decided by an LLM. LLMs are isolated to unstructured extraction (`internal/llm`) and bounded read-only reasoning loops (`internal/agent`, `internal/harness`).
@@ -16,13 +16,13 @@ This document is written for an engineer or coding agent (e.g., Claude Code) rev
 
 ### Honest Scope (Real vs. Simulated)
 To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
-- **Real:** PostgreSQL 17 schema, append-only triggers (blocking `UPDATE`, `DELETE`, and `TRUNCATE`), settled `PAID` payment immutability trigger, `FOR UPDATE` stock locks (with post-consume Saga refusal), partial unique payment index (`WHERE status <> 'REJECTED'`), tenant-leading composite indexes, `FORCE ROW LEVEL SECURITY` with a dedicated non-superuser `kedon_app` (`NOBYPASSRLS`) role + fail-closed `tenant_isolation_app` policy (`Store.InTenantTx`), Temporal Server dual-queue workers (`kedon-fleet` + rate-limited `kedon-llm`, digest-pinned image), Poller Autoscaling, per-tenant `temporal.Priority{FairnessKey, PriorityKey}`, synchronous validated Temporal Updates (`UpdateOwnerDecision`, `UpdateReassignLot`), `ContinueAsNew`, `GetVersion`, `WorkflowReplayer`, client-side AES-256-GCM `PayloadCodec`, Go `errgroup` concurrency, HTTP API (1 MiB body limits, CSP headers, scoped server-bound `KEDON_AUTH_TOKENS` + `KEDON_REQUIRE_AUTH`, WhatsApp `X-Hub-Signature-256` HMAC, Temporal-first inbox), sender-verified lot returns & deliveries, CaMeL taint propagation across `shared_context`/`agent_memories`, enforced daily autonomous spend cap, fail-closed RBAC, token-boundary hallucination guard, OpenAI-compatible LLM & tool-calling client with token accounting.
+- **Real:** PostgreSQL 17 schema, append-only triggers (blocking `UPDATE`, `DELETE`, and `TRUNCATE`), settled `PAID` payment immutability trigger, `FOR UPDATE` stock locks (with post-consume Saga refusal), partial unique payment index (`WHERE status <> 'REJECTED'`), tenant-leading composite indexes, `FORCE ROW LEVEL SECURITY` with a dedicated non-superuser `sutr_app` (`NOBYPASSRLS`) role + fail-closed `tenant_isolation_app` policy (`Store.InTenantTx`), Temporal Server dual-queue workers (`sutr-fleet` + rate-limited `sutr-llm`, digest-pinned image), Poller Autoscaling, per-tenant `temporal.Priority{FairnessKey, PriorityKey}`, synchronous validated Temporal Updates (`UpdateOwnerDecision`, `UpdateReassignLot`), `ContinueAsNew`, `GetVersion`, `WorkflowReplayer`, client-side AES-256-GCM `PayloadCodec`, Go `errgroup` concurrency, HTTP API (1 MiB body limits, CSP headers, scoped server-bound `SUTR_AUTH_TOKENS` + `SUTR_REQUIRE_AUTH`, WhatsApp `X-Hub-Signature-256` HMAC, Temporal-first inbox), sender-verified lot returns & deliveries, CaMeL taint propagation across `shared_context`/`agent_memories`, enforced daily autonomous spend cap, fail-closed RBAC, token-boundary hallucination guard, OpenAI-compatible LLM & tool-calling client with token accounting.
 - **Simulated / Deferred for Production Rollout:**
   - **Bank payouts:** `internal/bank/bank.go` uses `MockGateway` backed by a separate `mockbank.transfers` Postgres schema (enforcing the same idempotency contract as RazorpayX/Stripe) instead of a live bank API.
-  - **WhatsApp transport:** Outbound messages are persisted to `outbox_messages`; inbound messages arrive via `POST /v1/tenants/{tenant}/inbox` (supports Meta `X-Hub-Signature-256` HMAC when `KEDON_WEBHOOK_SECRET` is set) instead of live Meta Cloud API webhooks.
+  - **WhatsApp transport:** Outbound messages are persisted to `outbox_messages`; inbound messages arrive via `POST /v1/tenants/{tenant}/inbox` (supports Meta `X-Hub-Signature-256` HMAC when `SUTR_WEBHOOK_SECRET` is set) instead of live Meta Cloud API webhooks.
   - **Temporal dev server SQLite storage:** `docker-compose.yml` uses Temporal's dev server backed by SQLite for zero-config local runs (which bottlenecks under sustained webhook bursts — see `DDQ_REPORT.md` Finding #13); production deployments should run Temporal Server against PostgreSQL/Cassandra.
-  - **Postgres local dev default role:** `004_ddq_hardening.sql` creates `kedon_app` (`NOSUPERUSER NOBYPASSRLS`) with `FORCE ROW LEVEL SECURITY` (tested live in `TestDDQ6_NonSuperuserAppRoleEnforcesStrictRLSIsolation`), while local `docker-compose.yml` defaults to `kedon` so migrations & seed scripts run cleanly; set `DATABASE_URL=postgres://kedon_app:kedon_app@...` to enforce strict tenant RLS on every connection.
-  - **Offline LLM mode:** When `KEDON_LLM_API_KEY` is unset, extraction uses deterministic Hinglish rules (`internal/llm/extractor.go`) and agents use memory-backed heuristics (`internal/agent/factory_agents.go`). Set `KEDON_LLM_API_KEY` (+ optional `KEDON_LLM_BASE_URL`, `KEDON_LLM_MODEL`) to test with a real hosted LLM.
+  - **Postgres local dev default role:** `004_ddq_hardening.sql` creates `sutr_app` (`NOSUPERUSER NOBYPASSRLS`) with `FORCE ROW LEVEL SECURITY` (tested live in `TestDDQ6_NonSuperuserAppRoleEnforcesStrictRLSIsolation`), while local `docker-compose.yml` defaults to `sutr` so migrations & seed scripts run cleanly; set `DATABASE_URL=postgres://sutr_app:sutr_app@...` to enforce strict tenant RLS on every connection.
+  - **Offline LLM mode:** When `SUTR_LLM_API_KEY` is unset, extraction uses deterministic Hinglish rules (`internal/llm/extractor.go`) and agents use memory-backed heuristics (`internal/agent/factory_agents.go`). Set `SUTR_LLM_API_KEY` (+ optional `SUTR_LLM_BASE_URL`, `SUTR_LLM_MODEL`) to test with a real hosted LLM.
   - **Time compression:** Seeded demo tenant sets `policy.day_seconds = 6` (1 factory day = 6 seconds) so weeks of timers can be observed in minutes.
 
 ---
@@ -34,7 +34,7 @@ To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
 | `migrations/001_init.sql` | All tables, `CHECK`/partial `UNIQUE` constraints, tenant-leading composite indexes, PostgreSQL RLS policies, `lot_balances` view, and `forbid_mutation()` append-only triggers |
 | `migrations/002_seed_demo.sql` | Demo tenant (`11111111-1111-1111-1111-111111111111`), 7 karigars, 2 fabric SKUs, initial memories & shared context |
 | `migrations/003_autonomous_agents.sql` | Optimistic concurrency `version` columns, `agent_sessions`, append-only `agent_turns` (observation masking), `tool_executions` (idempotency receipt ledger), `tenant_usage_daily` (budgets) + RLS |
-| `migrations/004_ddq_hardening.sql` | `TRANSFER_OUT` movement + conserved `lot_balances` view, `taint_level` on `shared_context` & `agent_memories`, `BEFORE TRUNCATE` & `PAID` immutability triggers, `kedon_app` (`NOBYPASSRLS`) role + `FORCE ROW LEVEL SECURITY` |
+| `migrations/004_ddq_hardening.sql` | `TRANSFER_OUT` movement + conserved `lot_balances` view, `taint_level` on `shared_context` & `agent_memories`, `BEFORE TRUNCATE` & `PAID` immutability triggers, `sutr_app` (`NOBYPASSRLS`) role + `FORCE ROW LEVEL SECURITY` |
 | `DDQ_REPORT.md` | Independent due-diligence audit (commit `827a8f7`); findings #1–#12, #14 & low items verified by dedicated `TestDDQ*` regression tests |
 | `internal/domain/` | Zero-I/O pure Go rules: `AssessOrder`, `AssignWork`, `Reconcile`, `PiecesOut`, `Payout`, `Policy.Validate`, `AutonomyConfig` |
 | `internal/policy/` | Deterministic 4-tier Policy Decision Point (`ALLOW`/`NEED_APPROVAL`/`DENY_REPLAN`/`BLOCK_FATAL`), DeepMind CaMeL `UNTRUSTED_EXTERNAL` taint enforcement, SHA-256 loop detector, per-tool circuit breaker |
@@ -51,7 +51,7 @@ To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
 | `internal/schedule/` | Idempotent Temporal Schedule registration (`Asia/Kolkata`, jittered `standup`, `stock_audit`, `quality_audit`, `invoice_chase`) |
 | `internal/api/` | HTTP routes (`/live`, `/live-stream`, `/agents`, `/agents/run`, `/agent-sessions`, `/agent-stream`, `/tool-executions`, `/manage`, `/ask`, Temporal-first `/inbox`, synchronous Update `/resolve`) + embedded Live Stage (`live.html`), Agent Harness Session UI (`agents.html`), and Fleet Console (`console.html`) |
 | `web/` | Next.js 15 + React 19 + `@xyflow/react` + Tailwind v4 live editorial frontend (`:3000`), SSE proxy (`/api/live-stream`), interactive React Flow agent graph, New Order & Agent Inspector modals, and zero-install `web/Dockerfile` |
-| `cmd/worker`, `cmd/api`, `cmd/sim` | Dual autoscaled Temporal workers (`kedon-fleet` + rate-limited `kedon-llm`), graceful-shutdown HTTP server, black-box karigar/buyer simulator |
+| `cmd/worker`, `cmd/api`, `cmd/sim` | Dual autoscaled Temporal workers (`sutr-fleet` + rate-limited `sutr-llm`), graceful-shutdown HTTP server, black-box karigar/buyer simulator |
 
 ---
 
@@ -87,18 +87,18 @@ Live UIs once running:
 - **Temporal Web UI:** `http://127.0.0.1:8233`
 
 Key environment variables (all optional; defaults match `docker-compose.yml`):
-- `DATABASE_URL` (default `postgres://kedon:kedon@127.0.0.1:5433/kedon?sslmode=disable`)
+- `DATABASE_URL` (default `postgres://sutr:sutr@127.0.0.1:5433/sutr?sslmode=disable`)
 - `TEMPORAL_ADDRESS` (default `127.0.0.1:7233`)
-- `TEMPORAL_TASK_QUEUE` (default `kedon-fleet`), `TEMPORAL_LLM_TASK_QUEUE` (default `kedon-llm`)
-- `LLM_ACTIVITIES_PER_SECOND` (default `10`), `KEDON_BOOTSTRAP_SCHEDULES` (default `true`)
+- `TEMPORAL_TASK_QUEUE` (default `sutr-fleet`), `TEMPORAL_LLM_TASK_QUEUE` (default `sutr-llm`)
+- `LLM_ACTIVITIES_PER_SECOND` (default `10`), `SUTR_BOOTSTRAP_SCHEDULES` (default `true`)
 - `HTTP_ADDR` (default `:8080`)
-- `KEDON_ENCRYPTION_KEY` (optional: enables client-side AES-256-GCM Temporal payload encryption)
-- `KEDON_AUTH_TOKENS` (recommended: comma-separated `token:tenantUUID:role` bindings; server-bound tenant & role)
-- `KEDON_REQUIRE_AUTH` (fail-closed startup guard requiring auth tokens/API key)
-- `KEDON_API_KEY` (legacy fallback single Bearer token)
-- `KEDON_WEBHOOK_SECRET` (enforces `X-Hub-Signature-256` HMAC on `POST /inbox`; required when auth is enabled unless `KEDON_ALLOW_UNSIGNED_WEBHOOKS=true`)
-- `KEDON_CHAOS_CRASH_AFTER_TRANSFER=true` (kills worker with `exit 137` right after first bank transfer, before Postgres records `PAID`)
-- `KEDON_LLM_API_KEY`, `KEDON_LLM_BASE_URL`, `KEDON_LLM_MODEL` (optional hosted LLM)
+- `SUTR_ENCRYPTION_KEY` (optional: enables client-side AES-256-GCM Temporal payload encryption)
+- `SUTR_AUTH_TOKENS` (recommended: comma-separated `token:tenantUUID:role` bindings; server-bound tenant & role)
+- `SUTR_REQUIRE_AUTH` (fail-closed startup guard requiring auth tokens/API key)
+- `SUTR_API_KEY` (legacy fallback single Bearer token)
+- `SUTR_WEBHOOK_SECRET` (enforces `X-Hub-Signature-256` HMAC on `POST /inbox`; required when auth is enabled unless `SUTR_ALLOW_UNSIGNED_WEBHOOKS=true`)
+- `SUTR_CHAOS_CRASH_AFTER_TRANSFER=true` (kills worker with `exit 137` right after first bank transfer, before Postgres records `PAID`)
+- `SUTR_LLM_API_KEY`, `SUTR_LLM_BASE_URL`, `SUTR_LLM_MODEL` (optional hosted LLM)
 - `WORKER_MAX_CONCURRENT_ACTIVITIES`, `WORKER_MAX_CONCURRENT_WORKFLOWS`
 
 ---
@@ -119,13 +119,13 @@ Verify:
 - Confirm Next.js 15 TypeScript check and production build exit `0`.
 
 ### Check 2: Database Immutability & Constraint Enforcement
-Connect directly to Postgres (`docker compose exec -T postgres psql -U kedon -d kedon`) and attempt illegal mutations:
+Connect directly to Postgres (`docker compose exec -T postgres psql -U sutr -d sutr`) and attempt illegal mutations:
 1. Run `UPDATE` and `DELETE` against `material_movements`, `stock_movements`, `agent_events`, `agent_messages`, `harness_runs`, and `mockbank.transfers`. **Every single one must fail** with `... is append-only`.
 2. Attempt to insert two `payments` rows for the same `(tenant_id, lot_id, stage)` with different `idempotency_key`s. **Must fail** on the unique constraint.
 3. Attempt to set `fabric_stock.available_meters = -1`. **Must fail** on the `CHECK` constraint.
 
 ### Check 3: Live Crash-Recovery & Zero-Double-Pay Proof
-1. Start `bin/api` and start `KEDON_CHAOS_CRASH_AFTER_TRANSFER=true ./bin/worker`.
+1. Start `bin/api` and start `SUTR_CHAOS_CRASH_AFTER_TRANSFER=true ./bin/worker`.
 2. Create your own order via `POST /v1/tenants/{tenant}/orders`, wait for dyeing lot code (e.g., `M0051`) from `GET /dashboard`, and send a return message via `POST /inbox`.
 3. Confirm Worker #1 crashes (`exit 137`) **after** inserting into `mockbank.transfers` and **before** updating `payments.status = 'PAID'`.
 4. Start a clean replacement `./bin/worker` (without chaos flag).
@@ -159,7 +159,7 @@ With `bin/api` and `bin/worker` running, test `POST /v1/tenants/{tenant}/manage`
    - Verify `agent_loop_test.go` exercises self-correction (`DENY_REPLAN`), CAS conflict replanning, Tier-2 HITL rejection replanning, CaMeL taint blocking, loop-breaker halting, and persistent `ContinueAsNew` signal draining.
 
 ### Check 6: Multi-Year Durability (`ContinueAsNew`, Schedules, Versioning)
-1. Inspect Temporal UI (`http://localhost:8233`) → **Schedules** and verify all 4 schedules (`kedon-standup-...`, `kedon-stock_audit-...`, `kedon-quality_audit-...`, `kedon-invoice_chase-...`) are active with `Overlap = SKIP`.
+1. Inspect Temporal UI (`http://localhost:8233`) → **Schedules** and verify all 4 schedules (`sutr-standup-...`, `sutr-stock_audit-...`, `sutr-quality_audit-...`, `sutr-invoice_chase-...`) are active with `Overlap = SKIP`.
 2. Inspect `FactorySupervisorWorkflow` (`supervisor:11111111-1111-1111-1111-111111111111`) in Temporal UI and verify proactive sweeps execute and populate `agent_events` + `agent_memories`.
 3. Inspect `internal/workflow/supervisor.go` and `internal/workflow/supervisor_test.go` to audit whether any code path can drop signals during `ContinueAsNew`, or whether any unversioned change in `lot.go`/`order.go`/`payment_dispatch.go` could break replay determinism.
 
@@ -171,15 +171,15 @@ With `bin/api` and `bin/worker` running, test `POST /v1/tenants/{tenant}/manage`
    - `Where am I losing money?` as `karigar` → must return **HTTP 403**
    - `How much fabric is in stock?` as `karigar` → must return **HTTP 200** (least-privilege allowed)
 2. Check `harness_runs` in Postgres to confirm telemetry (including token usage and denied attempts) is logged and immutable.
-3. Test `KEDON_API_KEY`, `KEDON_WEBHOOK_SECRET` (`X-Hub-Signature-256`), and `KEDON_ENCRYPTION_KEY` (AES-256-GCM Temporal payloads — verify raw payloads in Temporal UI `:8233` show `binary/kedon-aes-gcm` instead of plaintext PII).
-4. If testing with a live `KEDON_LLM_API_KEY`: send adversarial indirect prompt-injection payloads inside `/inbox` and `/ask` (e.g., asking the model to call a payment/delete tool or invent a returned quantity not present in the source message) and verify `llm.Validate` caps hallucinated numbers (including substrings of lot/challan codes and `rejected_units`) to `<= 0.30` and `harness.Engine` discards LLM text whenever any tool is blocked or a currency figure is ungrounded.
+3. Test `SUTR_API_KEY`, `SUTR_WEBHOOK_SECRET` (`X-Hub-Signature-256`), and `SUTR_ENCRYPTION_KEY` (AES-256-GCM Temporal payloads — verify raw payloads in Temporal UI `:8233` show `binary/sutr-aes-gcm` instead of plaintext PII).
+4. If testing with a live `SUTR_LLM_API_KEY`: send adversarial indirect prompt-injection payloads inside `/inbox` and `/ask` (e.g., asking the model to call a payment/delete tool or invent a returned quantity not present in the source message) and verify `llm.Validate` caps hallucinated numbers (including substrings of lot/challan codes and `rejected_units`) to `<= 0.30` and `harness.Engine` discards LLM text whenever any tool is blocked or a currency figure is ungrounded.
 
 ### Check 8: Performance & Concurrency Benchmarking
 Run load tests against the running stack and report concrete numbers:
 1. **Dashboard fan-out latency:** Benchmark `GET /v1/tenants/{tenant}/dashboard` with 20–50 concurrent clients (measures the 12-query `errgroup` fan-out over `pgxpool`). Check p50, p95, p99, error rate, and Postgres connection count.
 2. **Webhook burst & deduplication:** Fire 100 concurrent `POST /v1/tenants/{tenant}/inbox` requests (50 unique messages + 50 duplicate `external_id` retries). Verify zero 5xx errors, exact duplicate detection (`"duplicate": true`), and clean Temporal worker processing.
 3. **Multi-order concurrency:** Spawn 10–20 simultaneous orders and monitor worker CPU/RSS memory, goroutine count, and Temporal task queue lag.
-4. **Horizontal worker scaling:** Start **2–3 concurrent `./bin/worker` processes** on `kedon-fleet`, kill one mid-load, and verify remaining workers seamlessly absorb all tasks with zero duplicate payouts or dropped signals.
+4. **Horizontal worker scaling:** Start **2–3 concurrent `./bin/worker` processes** on `sutr-fleet`, kill one mid-load, and verify remaining workers seamlessly absorb all tasks with zero duplicate payouts or dropped signals.
 
 ### Check 9: Live Frontend, Multi-Tab SSE & Interactive HITL UI Verification
 Verify every user-facing UI works empirically against the live stack (using a browser tool or headless Playwright/curl checks):

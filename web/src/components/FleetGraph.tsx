@@ -184,7 +184,7 @@ export function FleetGraph({
 
       <div className="relative h-[480px] w-full overflow-hidden rounded-[22px] border border-[#DEDDD8] bg-[#FAF9F7] shadow-[0_4px_20px_rgba(14,14,16,0.03)]">
         <div className="pointer-events-none absolute top-3.5 left-3.5 z-10 flex max-w-[calc(100%-28px)] items-center gap-2 rounded-full border border-[#DEDDD8] bg-white/95 px-3.5 py-1.5 text-xs shadow-xs backdrop-blur">
-          <span className="h-2 w-2 shrink-0 rounded-full bg-[#3347FF] kedon-dot-live" />
+          <span className="h-2 w-2 shrink-0 rounded-full bg-[#3347FF] sutr-dot-live" />
           <span className="shrink-0 font-[family-name:var(--font-geist-mono)] font-medium text-[#001399]">
             {activePulse
               ? `${activePulse.from.toUpperCase()} → ${activePulse.to.toUpperCase()}`

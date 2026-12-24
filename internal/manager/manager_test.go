@@ -7,9 +7,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/harness"
-	"github.com/AryaMajumder38/kedon-agent/internal/workflow"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/harness"
+	"github.com/AryaMajumder38/sutr-os/internal/workflow"
 )
 
 type mockDispatcher struct {

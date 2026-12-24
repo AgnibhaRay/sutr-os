@@ -435,7 +435,7 @@ export function LiveOrchestrationApp() {
       ? Math.round(((stats?.autonomous_events ?? 0) / totalActions) * 100)
       : 100;
 
-  // Derive concise Kedon-style mono status line per roster agent
+  // Derive concise mono status line per roster agent
   const rosterData = useMemo(() => {
     const sessions = snap?.sessions ?? [];
     return ROSTER_ROWS.map((row) => {
@@ -510,7 +510,7 @@ export function LiveOrchestrationApp() {
         Skip to content
       </a>
 
-      {/* Soft cobalt ambient wash (top-left, Kedon signature) */}
+      {/* Soft cobalt ambient wash (top-left, Sutr signature) */}
       <div
         aria-hidden="true"
         className="pointer-events-none fixed -top-32 -left-32 h-[540px] w-[540px] rounded-full bg-[radial-gradient(circle,rgba(51,71,255,0.08)_0%,rgba(0,19,153,0.025)_46%,rgba(250,249,247,0)_72%)]"
@@ -524,7 +524,7 @@ export function LiveOrchestrationApp() {
               className={[
                 "inline-block h-2.5 w-2.5 rounded-full",
                 connState === "live"
-                  ? "bg-[#3347FF] kedon-dot-live"
+                  ? "bg-[#3347FF] sutr-dot-live"
                   : connState === "offline"
                     ? "bg-[#8A8780]"
                     : "bg-[#8C9BFF]",
@@ -532,7 +532,7 @@ export function LiveOrchestrationApp() {
               aria-hidden="true"
             />
             <span className="text-[22px] font-medium tracking-[-0.03em] text-[#0E0E10]">
-              kedon
+              sutr
             </span>
             <span className="hidden rounded-full border border-[#DEDDD8] bg-[#FAF9F7] px-2.5 py-0.5 font-[family-name:var(--font-geist-mono)] text-[10px] uppercase tracking-[0.08em] text-[#6F6B64] sm:inline-block">
               {connState === "live"
@@ -588,12 +588,12 @@ export function LiveOrchestrationApp() {
       </header>
 
       <main id="main-stage" tabIndex={-1}>
-        {/* SECTION 1: Hero Command + Iconic Kedon Live Roster */}
+        {/* SECTION 1: Hero Command + Live Agent Roster */}
         <section className="relative mx-auto grid max-w-[1220px] grid-cols-1 items-start gap-10 px-5 pt-10 pb-14 sm:px-8 lg:grid-cols-[1.06fr_0.94fr] lg:gap-14 lg:pt-14 lg:pb-16">
           {/* Left: Talk to your factory */}
           <div>
             <p className="font-[family-name:var(--font-geist-mono)] text-[11px] font-medium uppercase tracking-[0.09em] text-[#001399]">
-              KEDON IS RUNNING ·{" "}
+              SUTR IS RUNNING ·{" "}
               {(tenantInfo?.name || "Meena Garments, Kolkata").toUpperCase()}
             </p>
             <h1 className="mt-3 text-[44px] leading-[1.01] font-medium tracking-[-0.045em] text-[#0E0E10] sm:text-[56px]">
@@ -777,7 +777,7 @@ export function LiveOrchestrationApp() {
               )}
             </AnimatePresence>
 
-            {/* Calm "Needs your tap" Surface (#E6E8F5 from heykedon.com) */}
+            {/* Calm "Needs your tap" Surface (#E6E8F5) */}
             <div className="mt-6">
               {escalations.length === 0 ? (
                 <div className="flex items-center justify-between rounded-2xl border border-[#DEDDD8] bg-white px-4 py-3 text-[13px] text-[#55534D]">
@@ -804,7 +804,7 @@ export function LiveOrchestrationApp() {
                     >
                       <div className="flex items-center justify-between gap-2 font-[family-name:var(--font-geist-mono)] text-[10.5px] font-medium uppercase tracking-[0.08em] text-[#001399]">
                         <span className="flex items-center gap-2">
-                          <span className="h-2 w-2 rounded-full bg-[#3347FF] kedon-dot-live" />
+                          <span className="h-2 w-2 rounded-full bg-[#3347FF] sutr-dot-live" />
                           NEEDS YOUR TAP · {esc.agent}
                         </span>
                         <span>{shortTime(esc.created_at)}</span>
@@ -858,7 +858,7 @@ export function LiveOrchestrationApp() {
             </div>
           </div>
 
-          {/* Right: Iconic Kedon Live Agent Roster Card */}
+          {/* Right: Live Agent Roster Card */}
           <div
             aria-label="Live agent team"
             className="rounded-[22px] border border-[#DEDDD8] bg-white px-6 py-2 shadow-[0_6px_28px_rgba(14,14,16,0.035)]"
@@ -883,7 +883,7 @@ export function LiveOrchestrationApp() {
                     className={[
                       "inline-block h-2 w-2 rounded-full transition",
                       agent.active
-                        ? "bg-[#3347FF] kedon-dot-live"
+                        ? "bg-[#3347FF] sutr-dot-live"
                         : "bg-[#CFC7B5]",
                     ].join(" ")}
                     aria-hidden="true"

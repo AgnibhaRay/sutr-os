@@ -1,7 +1,7 @@
-// Command worker runs the Kedon agent fleet across two isolated Temporal task
+// Command worker runs the Sutr agent fleet across two isolated Temporal task
 // queues:
-//   - kedon-fleet (core): deterministic workflows, Postgres ledger & bank payouts
-//   - kedon-llm   (llm):  rate-limited LLM extraction & bounded agent loops
+//   - sutr-fleet (core): deterministic workflows, Postgres ledger & bank payouts
+//   - sutr-llm   (llm):  rate-limited LLM extraction & bounded agent loops
 //
 // Pollers autoscale dynamically via Temporal SDK v1.53 PollerBehaviorAutoscaling,
 // and WorkerStopTimeout exceeds the longest activity timeout for zero-drop deploys.
@@ -24,16 +24,16 @@ import (
 	tlog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/worker"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/activities"
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
-	"github.com/AryaMajumder38/kedon-agent/internal/bank"
-	"github.com/AryaMajumder38/kedon-agent/internal/codec"
-	"github.com/AryaMajumder38/kedon-agent/internal/config"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/llm"
-	"github.com/AryaMajumder38/kedon-agent/internal/schedule"
-	"github.com/AryaMajumder38/kedon-agent/internal/tools"
-	"github.com/AryaMajumder38/kedon-agent/internal/workflow"
+	"github.com/AryaMajumder38/sutr-os/internal/activities"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/bank"
+	"github.com/AryaMajumder38/sutr-os/internal/codec"
+	"github.com/AryaMajumder38/sutr-os/internal/config"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/llm"
+	"github.com/AryaMajumder38/sutr-os/internal/schedule"
+	"github.com/AryaMajumder38/sutr-os/internal/tools"
+	"github.com/AryaMajumder38/sutr-os/internal/workflow"
 )
 
 func main() {
@@ -99,7 +99,7 @@ func main() {
 		}
 		slog.Info("Autonomous LLM agents + bounded loops enabled", "model", cfg.LLMModel, "llm_queue", cfg.TaskQueueLLM)
 	} else {
-		slog.Info("LLM offline mode: Hinglish rules + offline multi-turn agent reasoner (set KEDON_LLM_API_KEY for live probabilistic LLM agents)")
+		slog.Info("LLM offline mode: Hinglish rules + offline multi-turn agent reasoner (set SUTR_LLM_API_KEY for live probabilistic LLM agents)")
 	}
 
 	launcher := &workflow.TemporalLauncher{Client: c, TaskQueue: cfg.TaskQueue}
@@ -164,7 +164,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	slog.Info("kedon fleet workers started",
+	slog.Info("sutr fleet workers started",
 		"core_queue", cfg.TaskQueue,
 		"llm_queue", cfg.TaskQueueLLM,
 		"llm_rps", cfg.LLMRateLimit,

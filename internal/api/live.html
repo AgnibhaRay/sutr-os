@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Kedon · Live Multi-Agent Orchestration</title>
+<title>Sutr · Live Multi-Agent Orchestration</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap">
@@ -85,16 +85,16 @@ header.topbar{
   backdrop-filter:saturate(1.4) blur(14px);
 }
 .brand-group{display:flex;align-items:center;gap:12px;min-inline-size:0}
-.kedon-dot{
+.sutr-dot{
   inline-size:10px;block-size:10px;border-radius:50%;
   background:var(--cobalt);
   box-shadow:0 0 14px var(--cobalt);
   flex-shrink:0;
 }
-.kedon-dot.reconnecting{background:var(--warn);box-shadow:0 0 12px var(--warn)}
+.sutr-dot.reconnecting{background:var(--warn);box-shadow:0 0 12px var(--warn)}
 @media (prefers-reduced-motion:no-preference){
-  .kedon-dot{animation:kedonPulse 3.6s ease-in-out infinite}
-  @keyframes kedonPulse{50%{transform:scale(1.28);box-shadow:0 0 22px var(--cobalt)}}
+  .sutr-dot{animation:sutrPulse 3.6s ease-in-out infinite}
+  @keyframes sutrPulse{50%{transform:scale(1.28);box-shadow:0 0 22px var(--cobalt)}}
 }
 .brand-text{display:flex;flex-direction:column;min-inline-size:0}
 .brand-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -835,10 +835,10 @@ dialog.inspector::backdrop{
 
 <header class="topbar">
   <div class="brand-group">
-    <span class="kedon-dot" id="conn-dot" aria-hidden="true"></span>
+    <span class="sutr-dot" id="conn-dot" aria-hidden="true"></span>
     <div class="brand-text">
       <div class="brand-row">
-        <h1>kedon <span class="sub">live orchestration</span></h1>
+        <h1>sutr <span class="sub">live orchestration</span></h1>
       </div>
       <div class="factory-line mono" id="factory-title">CONNECTING TO FACTORY…</div>
     </div>
@@ -1038,10 +1038,10 @@ dialog.inspector::backdrop{
 
   const params = new URLSearchParams(location.search);
   const TENANT = params.get('tenant') || '11111111-1111-1111-1111-111111111111';
-  const AUTH_TOKEN = params.get('token') || localStorage.getItem('kedon_token') || '';
+  const AUTH_TOKEN = params.get('token') || localStorage.getItem('sutr_token') || '';
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  // Topology of the coherent Kedon fleet: 7 visible interactive hubs mapped to
+  // Topology of the coherent Sutr fleet: 7 visible interactive hubs mapped to
   // both the 5 LLM autonomous personas and the deterministic floor workflows.
   const AGENT_NODES = [
     { id:'owner',       label:'Factory Owner',     tag:'HITL TAP',  role:'Approves Tier-2 policy exceptions only',     x:16, y:29, aliases:['owner','human'] },
@@ -1430,7 +1430,7 @@ dialog.inspector::backdrop{
     const cap = snap.autonomy_policy || {};
 
     document.getElementById('factory-title').textContent =
-      (tenant.name || 'Meena Garments, Kolkata').toUpperCase() + ' · OWNER: ' + (tenant.owner_name || 'KRISH').toUpperCase();
+      (tenant.name || 'Meena Garments, Kolkata').toUpperCase() + ' · OWNER: ' + (tenant.owner_name || 'VIKRAM').toUpperCase();
 
     const storyline = buildStoryline(snap);
 

@@ -6,10 +6,10 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/workflow"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/activities"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/llm"
-	"github.com/AryaMajumder38/kedon-agent/internal/policy"
+	"github.com/AryaMajumder38/sutr-os/internal/activities"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/llm"
+	"github.com/AryaMajumder38/sutr-os/internal/policy"
 )
 
 // InboxWorkflow is the Inbox agent: one durable run per inbound message.

@@ -15,12 +15,12 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
-	"github.com/AryaMajumder38/kedon-agent/internal/bank"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/llm"
-	"github.com/AryaMajumder38/kedon-agent/internal/tools"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/bank"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/llm"
+	"github.com/AryaMajumder38/sutr-os/internal/tools"
 )
 
 // Chaos injects real failures for demos. It is how we PROVE crash safety.
@@ -99,7 +99,7 @@ func (a *Activities) Escalate(ctx context.Context, in EscalateInput) (string, er
 		TenantID: in.TenantID, OrderID: in.OrderID, WorkflowID: in.WorkflowID, Agent: in.Agent, Kind: in.Kind,
 		Question: in.Question, Options: in.Options, Context: in.Context, DedupeKey: in.DedupeKey,
 	}, ledger.Message{TenantID: in.TenantID, OrderID: in.OrderID, Name: t.OwnerName, Phone: t.OwnerPhone,
-		Body: fmt.Sprintf("%s ji, Kedon needs one tap from you: %s [%s]", t.OwnerName, in.Question, strings.Join(in.Options, " / "))})
+		Body: fmt.Sprintf("%s ji, Sutr needs one tap from you: %s [%s]", t.OwnerName, in.Question, strings.Join(in.Options, " / "))})
 }
 
 // CancelEscalation marks an open escalation as superseded when its waiting

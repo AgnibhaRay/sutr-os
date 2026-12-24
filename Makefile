@@ -29,7 +29,7 @@ api:
 	go run ./cmd/api
 
 worker:
-	KEDON_CHAOS_CRASH_AFTER_TRANSFER=$(CHAOS) go run ./cmd/worker
+	SUTR_CHAOS_CRASH_AFTER_TRANSFER=$(CHAOS) go run ./cmd/worker
 
 sim:
 	go run ./cmd/sim

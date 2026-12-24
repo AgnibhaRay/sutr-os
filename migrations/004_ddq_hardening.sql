@@ -5,7 +5,7 @@
 --      lot_balances conserves issued units across parent & child lots.
 --   2. Finding #5: CaMeL taint_level tracking on shared_context & agent_memories
 --      to eliminate 2-hop taint laundering into trusted sessions.
---   3. Finding #6: Dedicated non-superuser NOBYPASSRLS role (kedon_app) +
+--   3. Finding #6: Dedicated non-superuser NOBYPASSRLS role (sutr_app) +
 --      FORCE ROW LEVEL SECURITY with fail-closed tenant_isolation_app policies.
 --   4. Low finding: Immutable PAID payment trigger blocking SQL tampering of
 --      amount_paise / beneficiary / bank_ref once settled.
@@ -86,20 +86,20 @@ ALTER TABLE agent_sessions
 -- 4. Dedicated non-superuser NOBYPASSRLS application role + fail-closed RLS.
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'kedon_app') THEN
-        CREATE ROLE kedon_app LOGIN PASSWORD 'kedon_app' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sutr_app') THEN
+        CREATE ROLE sutr_app LOGIN PASSWORD 'sutr_app' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
     END IF;
 END $$;
 
-GRANT USAGE ON SCHEMA public, mockbank TO kedon_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO kedon_app;
-REVOKE TRUNCATE ON ALL TABLES IN SCHEMA public, mockbank FROM kedon_app;
-GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA mockbank TO kedon_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public, mockbank TO kedon_app;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO kedon_app;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO kedon_app;
+GRANT USAGE ON SCHEMA public, mockbank TO sutr_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO sutr_app;
+REVOKE TRUNCATE ON ALL TABLES IN SCHEMA public, mockbank FROM sutr_app;
+GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA mockbank TO sutr_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public, mockbank TO sutr_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO sutr_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO sutr_app;
 
--- Enforce FORCE ROW LEVEL SECURITY + fail-closed tenant_isolation_app policy for kedon_app
+-- Enforce FORCE ROW LEVEL SECURITY + fail-closed tenant_isolation_app policy for sutr_app
 -- (empty app.tenant_id returns 0 rows and rejects cross-tenant INSERT/UPDATE).
 DO $$
 DECLARE tbl TEXT;
@@ -115,7 +115,7 @@ BEGIN
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', tbl);
         -- Admin/dev owner role retains backward-compatible policy when app.tenant_id is unset.
         EXECUTE format(
-            'CREATE POLICY tenant_isolation_admin ON %I TO kedon USING (' ||
+            'CREATE POLICY tenant_isolation_admin ON %I TO sutr USING (' ||
             'COALESCE(current_setting(''app.tenant_id'', true), '''') = '''' ' ||
             'OR tenant_id = current_setting(''app.tenant_id'', true)::uuid)',
             tbl
@@ -123,7 +123,7 @@ BEGIN
         -- Non-superuser application role is strictly fail-closed on BOTH read and write!
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation_app ON %I', tbl);
         EXECUTE format(
-            'CREATE POLICY tenant_isolation_app ON %I TO kedon_app ' ||
+            'CREATE POLICY tenant_isolation_app ON %I TO sutr_app ' ||
             'USING (COALESCE(current_setting(''app.tenant_id'', true), '''') <> '''' ' ||
             'AND tenant_id = current_setting(''app.tenant_id'', true)::uuid) ' ||
             'WITH CHECK (COALESCE(current_setting(''app.tenant_id'', true), '''') <> '''' ' ||

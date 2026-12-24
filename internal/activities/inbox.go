@@ -9,9 +9,9 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/llm"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/llm"
 )
 
 // ExtractMessage persists the inbound message idempotently (Temporal-first,
@@ -99,7 +99,7 @@ func (a *Activities) resolve(ctx context.Context, in ResolveInput, e llm.Extract
 		}
 		if lot.Status == domain.LotIssued || lot.Status == domain.LotLate {
 			return Route{Action: RouteNote, OrderID: lot.OrderID,
-				Reason: "bill noted; lot " + lot.LotCode + " is still open, Kedon pays automatically when it closes"}, nil
+				Reason: "bill noted; lot " + lot.LotCode + " is still open, Sutr pays automatically when it closes"}, nil
 		}
 		t, err := a.Store.GetTenant(ctx, in.TenantID)
 		if err != nil {

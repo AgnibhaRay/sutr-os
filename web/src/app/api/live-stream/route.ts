@@ -3,7 +3,7 @@ import { NextRequest } from "next/server";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-const GO_API_ORIGIN = process.env.KEDON_API_URL || "http://127.0.0.1:8080";
+const GO_API_ORIGIN = process.env.SUTR_API_URL || "http://127.0.0.1:8080";
 const DEFAULT_TENANT = "11111111-1111-1111-1111-111111111111";
 
 export async function GET(req: NextRequest) {

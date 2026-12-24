@@ -7,8 +7,8 @@ COPY package.json package-lock.json ./
 RUN npm ci
 
 COPY . .
-ARG KEDON_API_URL=http://api:8080
-ENV KEDON_API_URL=${KEDON_API_URL}
+ARG SUTR_API_URL=http://api:8080
+ENV SUTR_API_URL=${SUTR_API_URL}
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
@@ -18,7 +18,7 @@ ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV HOSTNAME=0.0.0.0
 ENV PORT=3000
-ENV KEDON_API_URL=http://api:8080
+ENV SUTR_API_URL=http://api:8080
 
 COPY --from=builder /app/package.json /app/package-lock.json ./
 COPY --from=builder /app/node_modules ./node_modules

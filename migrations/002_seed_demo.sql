@@ -1,7 +1,7 @@
 -- Demo factory: a kurta unit in Kolkata. Time is compressed: 1 factory day = 6 seconds.
 INSERT INTO tenants (id, name, owner_name, owner_phone, policy) VALUES (
     '11111111-1111-1111-1111-111111111111',
-    'Meena Garments, Kolkata', 'Krish', '+91-98300-00001',
+    'Meena Garments, Kolkata', 'Vikram', '+91-98300-00001',
     '{
       "stages": [
         {"name": "dyeing",     "role": "dyer",        "unit": "METERS", "units_per_piece": 1.6, "rate_paise": 3800, "sla_days": 5, "tolerance_pct": 3,   "max_lots": 1},

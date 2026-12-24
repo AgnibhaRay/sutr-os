@@ -1,4 +1,4 @@
-# Due-diligence report: kedon-agent
+# Due-diligence report: sutr-os
 
 **Audited commit:** `827a8f7` · **Date:** 24 December 2026 · **Application code changed:** none
 
@@ -15,7 +15,7 @@
 
 I read the Go source, migrations, scripts and docs, then ran the system on Windows 11 with Docker Desktop. I used my own test factories and messages, not `make demo`.
 
-The live tests used Kedon's offline mode. For the agent runtime, a local stand-in for the LLM played scripted tool calls, so the real policy, versioning and taint code ran. **No live LLM was tested.**
+The live tests used Sutr's offline mode. For the agent runtime, a local stand-in for the LLM played scripted tool calls, so the real policy, versioning and taint code ran. **No live LLM was tested.**
 
 | Check | Result |
 |---|---|
@@ -32,7 +32,7 @@ Test coverage ranges from 25.5% (`agent`) to 82.2% (`codec`). Five packages have
 I searched every tracked file for process execution, native-library loading, encoded blobs, credential-store access, and calls to unexpected hosts.
 
 - The Go code contacts only the configured LLM provider: Gemini, OpenAI, Groq or a custom URL.
-- The web consoles load fonts from Google and otherwise call only Kedon's own API. They contain no `innerHTML` use.
+- The web consoles load fonts from Google and otherwise call only Sutr's own API. They contain no `innerHTML` use.
 - There are no Go `replace` directives and no build or git hooks that download code.
 
 One privacy point: with an LLM key set, factory data is sent to that provider. For messages routed to the comms agent, this includes the sender's phone number (`internal/workflow/inbox.go:61`).
@@ -62,7 +62,7 @@ All six were reproduced on the running system.
 
 If an order is cancelled after the bank transfer but before the ledger update, the payment stays `PENDING` permanently. The money has gone, the order says `CANCELLED`, and nobody is alerted.
 
-- **Reproduce:** start the worker with `KEDON_CHAOS_CRASH_AFTER_TRANSFER=true`, return a lot, cancel the order while the worker is down, then restart it normally.
+- **Reproduce:** start the worker with `SUTR_CHAOS_CRASH_AFTER_TRANSFER=true`, return a lot, cancel the order while the worker is down, then restart it normally.
 - **Observed:** the bank shows ₹3,648 sent; the payment was still `PENDING` more than 75 s after restart, with no escalation.
 - **Likelihood:** the window is normally short. A crash or slow database widens it.
 - **Where:** `internal/workflow/payment_dispatch.go:132-139`
@@ -72,7 +72,7 @@ If an order is cancelled after the bank transfer but before the ledger update, t
 
 When a lot is late, the workflow waits for the owner to choose. Returns that arrive during that wait are queued, then discarded if the owner picks `close_short`.
 
-- **Observed:** 96 m issued and all 96 m returned (50, then 46). The ledger recorded 50. Kedon logged a false ₹5,174 `SHORT_RETURN` leak and paid the worker ₹1,900 instead of ₹3,648.
+- **Observed:** 96 m issued and all 96 m returned (50, then 46). The ledger recorded 50. Sutr logged a false ₹5,174 `SHORT_RETURN` leak and paid the worker ₹1,900 instead of ₹3,648.
 - **Where:** `internal/workflow/lot.go:301-303`. Temporal also logs `Workflow has unhandled signals`.
 - **Fix:** drain the return channel before closing the lot.
 
@@ -106,7 +106,7 @@ The taint label follows direct delegation, but it is lost when text is saved to 
 
 ### 6. Access control is off by default and incomplete
 
-- With no `KEDON_API_KEY` set, the whole API is open. Docker Compose publishes the API, Temporal and Postgres on all network interfaces, and the database password is `kedon`.
+- With no `SUTR_API_KEY` set, the whole API is open. Docker Compose publishes the API, Temporal and Postgres on all network interfaces, and the database password is `sutr`.
 - `sender_role` comes from the request body, so any caller can claim to be `owner`.
 - Creating and cancelling orders, restocking and triggering the supervisor need no role. Resolving an owner approval has no role check either.
 - One API key works for every tenant.
@@ -152,13 +152,13 @@ One Windows 11 PC, with Postgres and Temporal in Docker. Treat these as indicati
 | Inbox, 30 clients, Temporal as shipped | 15 req/s | 1,799 ms | 2,552 ms |
 | Inbox, 30 clients, Temporal in memory | 107 req/s | 278 ms | 349 ms |
 
-The inbox bottleneck is the Temporal development server writing to SQLite on a Docker volume, not Kedon's Go code. As shipped, 150 messages were still not all processed after 35 s, and 6 orders placed behind them made no progress for about 50 s. After earlier test runs had built up history, some requests also failed with 502. A production Temporal deployment is needed before claiming scale.
+The inbox bottleneck is the Temporal development server writing to SQLite on a Docker volume, not Sutr's Go code. As shipped, 150 messages were still not all processed after 35 s, and 6 orders placed behind them made no progress for about 50 s. After earlier test runs had built up history, some requests also failed with 502. A production Temporal deployment is needed before claiming scale.
 
 ## Does the project bring value?
 
 **As a reference or portfolio project: yes, clearly.** Many agent demos stop at calling tools. This one handles what happens when a tool call crashes, races or gets manipulated. The best parts are the payment idempotency, the stock locking, the self-correcting policy layer and the replayable workflows.
 
-**As a product: promising, but unproven.** The problem is concrete: small garment factories lose money to missing material, duplicate bills and late lots, and WhatsApp is a sensible place to meet them. The repo cannot yet show that Kedon solves it:
+**As a product: promising, but unproven.** The problem is concrete: small garment factories lose money to missing material, duplicate bills and late lots, and WhatsApp is a sensible place to meet them. The repo cannot yet show that Sutr solves it:
 
 - The bank and WhatsApp are simulated.
 - The repo contains no evidence of use by a real factory.

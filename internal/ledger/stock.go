@@ -9,7 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
 )
 
 // StockItem is one fabric SKU in a factory's warehouse.

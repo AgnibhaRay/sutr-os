@@ -1,4 +1,4 @@
-// Package domain holds Kedon's factory vocabulary and every deterministic rule
+// Package domain holds Sutr's factory vocabulary and every deterministic rule
 // the agent fleet relies on. Nothing in this package does I/O and nothing here
 // is ever decided by an LLM: money, quantities and deadlines are pure Go.
 package domain

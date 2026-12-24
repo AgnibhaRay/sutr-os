@@ -10,10 +10,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
 )
 
-// Tenant is one factory using Kedon.
+// Tenant is one factory using Sutr.
 type Tenant struct {
 	ID         string        `json:"id"`
 	Name       string        `json:"name"`

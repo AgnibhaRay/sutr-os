@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 )
 
 func TestLiveHTML_SecurityHeadersAndNoInnerHTML(t *testing.T) {
@@ -46,7 +46,7 @@ func TestLiveHTML_SecurityHeadersAndNoInnerHTML(t *testing.T) {
 func TestLiveOrchestration_SnapshotAndSSE(t *testing.T) {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
-		dsn = "postgres://kedon:kedon@127.0.0.1:5433/kedon?sslmode=disable"
+		dsn = "postgres://sutr:sutr@127.0.0.1:5433/sutr?sslmode=disable"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()

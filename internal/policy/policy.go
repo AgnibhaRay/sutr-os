@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
 )
 
 // Risk tiers classify every tool call's blast radius.
@@ -305,7 +305,7 @@ func (Engine) Evaluate(req Request) Verdict {
 				Decision:      VerdictDenyReplan,
 				EffectiveTier: tier,
 				ErrorCode:     "LOT_NOT_CLOSED",
-				Message:       fmt.Sprintf("Lot is still open (%s); Kedon pays karigars automatically once returned goods are reconciled.", req.TargetLotStatus),
+				Message:       fmt.Sprintf("Lot is still open (%s); Sutr pays karigars automatically once returned goods are reconciled.", req.TargetLotStatus),
 				Constraints:   map[string]any{"lot_status": req.TargetLotStatus},
 				SuggestedFix:  "Wait for lot return reconciliation before proposing a vendor payout, or record an advisory note.",
 			}

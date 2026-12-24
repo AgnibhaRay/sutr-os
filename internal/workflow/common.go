@@ -20,15 +20,15 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/activities"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/activities"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
 )
 
 // Task queues isolate fast deterministic DB/payout work from slow LLM calls so
 // an LLM burst at one factory never starves payouts for 499 other factories.
 const (
-	TaskQueue    = "kedon-fleet"
-	TaskQueueLLM = "kedon-llm"
+	TaskQueue    = "sutr-fleet"
+	TaskQueueLLM = "sutr-llm"
 )
 
 // Signals, synchronous validated Updates, and Queries.
@@ -96,7 +96,7 @@ func withMoneyOptions(ctx workflow.Context, tenantID string) workflow.Context {
 }
 
 // withLLMOptions routes slow multi-step LLM activities to the dedicated
-// rate-limited kedon-llm task queue with 90s timeout, 25s heartbeat failover,
+// rate-limited sutr-llm task queue with 90s timeout, 25s heartbeat failover,
 // bounded 4-attempt retries, and per-tenant fairness.
 func withLLMOptions(ctx workflow.Context, tenantID string) workflow.Context {
 	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{

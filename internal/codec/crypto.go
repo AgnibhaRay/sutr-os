@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	metadataEncodingEncrypted = "binary/kedon-aes-gcm"
+	metadataEncodingEncrypted = "binary/sutr-aes-gcm"
 	// MaxPayloadBytes guards against Temporal's hard 2 MB per-payload limit
 	// (large challan photos/audio must go to blob storage via Claim-Check).
 	MaxPayloadBytes = 1500 * 1024

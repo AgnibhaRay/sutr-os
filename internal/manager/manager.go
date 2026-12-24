@@ -1,4 +1,4 @@
-// Package manager implements Kedon's Company Manager Orchestrator.
+// Package manager implements Sutr's Company Manager Orchestrator.
 //
 // Unlike read-only Q&A chatbots, the Company Manager can coordinate the entire
 // factory end-to-end across Sales, Fabric, Purchase, People, Work-Orders,
@@ -27,11 +27,11 @@ import (
 	"go.temporal.io/sdk/client"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/harness"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/workflow"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/harness"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/workflow"
 )
 
 // Management directive kinds.
@@ -153,7 +153,7 @@ type DirectiveResponse struct {
 	Verified     bool          `json:"verified"`
 }
 
-// Manager is Kedon's end-to-end Company Manager Orchestrator.
+// Manager is Sutr's end-to-end Company Manager Orchestrator.
 type Manager struct {
 	Store      *ledger.Store
 	Harness    *harness.Engine

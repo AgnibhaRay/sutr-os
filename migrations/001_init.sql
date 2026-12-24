@@ -1,5 +1,5 @@
 -- =====================================================================
--- Kedon Autonomous Agent Fleet — Milestone 1: Deterministic Factory Ledger
+-- Sutr Autonomous Agent Fleet — Milestone 1: Deterministic Factory Ledger
 -- =====================================================================
 -- Principles
 --   1. Every row is scoped by tenant_id: one schema serves 1 factory or 500.

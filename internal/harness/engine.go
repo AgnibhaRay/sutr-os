@@ -1,4 +1,4 @@
-// Package harness implements intent-scoped agent harnesses around the Kedon
+// Package harness implements intent-scoped agent harnesses around the Sutr
 // factory engine. Instead of handing one orchestrator a "big bag of 30 tools",
 // every request is classified into a concrete intent and dispatched to a tight
 // cockpit with:
@@ -18,8 +18,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 )
 
 // Intent is the routed mission for a harness call.
@@ -35,7 +35,7 @@ const (
 // ErrForbidden is returned when a sender role tries to invoke a harness above its privileges.
 var ErrForbidden = errors.New("harness: sender role not authorized for this intent")
 
-// AskRequest is a natural-language question or command to Kedon.
+// AskRequest is a natural-language question or command to Sutr.
 type AskRequest struct {
 	TenantID   string `json:"tenant_id"`
 	SenderRole string `json:"sender_role"` // owner | manager | karigar
@@ -92,7 +92,7 @@ type Engine struct {
 	Specs  map[Intent]Spec
 }
 
-// NewEngine builds the production Kedon harness engine with all 4 factory harnesses.
+// NewEngine builds the production Sutr harness engine with all 4 factory harnesses.
 func NewEngine(store *ledger.Store, runner *agent.Runner) *Engine {
 	e := &Engine{Store: store, Runner: runner, Specs: map[Intent]Spec{}}
 	for _, sp := range e.defaultSpecs() {

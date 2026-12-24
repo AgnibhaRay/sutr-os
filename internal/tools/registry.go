@@ -3,9 +3,9 @@ package tools
 import (
 	"context"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/policy"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/policy"
 )
 
 // WorkflowLauncher decouples tool execution from Temporal's workflow package
@@ -71,7 +71,7 @@ var (
 	allRoles   = []string{"owner", "manager", "karigar", "system"}
 )
 
-// Catalog returns every governed tool definition in the Kedon agent runtime.
+// Catalog returns every governed tool definition in the Sutr agent runtime.
 func Catalog() map[string]ToolDef {
 	return map[string]ToolDef{
 		// ==================== TIER 0: READ-ONLY TOOLS ====================

@@ -18,13 +18,13 @@ import (
 	"go.temporal.io/sdk/converter"
 	tlog "go.temporal.io/sdk/log"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/agent"
-	"github.com/AryaMajumder38/kedon-agent/internal/api"
-	"github.com/AryaMajumder38/kedon-agent/internal/codec"
-	"github.com/AryaMajumder38/kedon-agent/internal/config"
-	"github.com/AryaMajumder38/kedon-agent/internal/harness"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
-	"github.com/AryaMajumder38/kedon-agent/internal/manager"
+	"github.com/AryaMajumder38/sutr-os/internal/agent"
+	"github.com/AryaMajumder38/sutr-os/internal/api"
+	"github.com/AryaMajumder38/sutr-os/internal/codec"
+	"github.com/AryaMajumder38/sutr-os/internal/config"
+	"github.com/AryaMajumder38/sutr-os/internal/harness"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/manager"
 )
 
 func main() {
@@ -98,7 +98,7 @@ func main() {
 		if strings.HasPrefix(cfg.HTTPAddr, ":") {
 			listenURL = "http://localhost" + cfg.HTTPAddr
 		}
-		slog.Info("kedon api + console",
+		slog.Info("sutr api + console",
 			"url", listenURL,
 			"task_queue", cfg.TaskQueue,
 			"api_auth", cfg.RequireAuth || cfg.APIKey != "" || cfg.AuthTokens != "",

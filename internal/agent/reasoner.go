@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/llm"
+	"github.com/AryaMajumder38/sutr-os/internal/llm"
 )
 
 // Message is one serialized turn in an autonomous agent's conversation history.
@@ -362,7 +362,7 @@ func (OfflineReasoner) ReasonOneTurn(_ context.Context, req TurnRequest) (TurnRe
 			observed = append(observed, fmt.Sprintf("%s -> %s", m.ToolName, clip(m.Content, 160)))
 		}
 	}
-	answer := fmt.Sprintf("[%s autonomous offline synthesis] Completed mission %q after inspecting live factory state (%d tool observations). Set KEDON_LLM_API_KEY to enable full probabilistic multi-turn LLM reasoning.",
+	answer := fmt.Sprintf("[%s autonomous offline synthesis] Completed mission %q after inspecting live factory state (%d tool observations). Set SUTR_LLM_API_KEY to enable full probabilistic multi-turn LLM reasoning.",
 		req.AgentName, clip(req.Goal, 100), len(observed))
 	return TurnResponse{
 		Content: answer,

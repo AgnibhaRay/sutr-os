@@ -33,26 +33,26 @@ type Config struct {
 }
 
 // Load reads env vars with local-dev defaults matching docker-compose.yml.
-// Auto-detects KEDON_LLM_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or GROQ_API_KEY
+// Auto-detects SUTR_LLM_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or GROQ_API_KEY
 // so live probabilistic agents activate immediately with any standard provider key.
 func Load() Config {
 	cpus := max(runtime.GOMAXPROCS(0), 2)
 	llmKey, llmBase, llmModel := resolveLLMConfig()
 	return Config{
-		DatabaseURL:           env("DATABASE_URL", "postgres://kedon:kedon@127.0.0.1:5433/kedon?sslmode=disable"),
+		DatabaseURL:           env("DATABASE_URL", "postgres://sutr:sutr@127.0.0.1:5433/sutr?sslmode=disable"),
 		TemporalAddress:       env("TEMPORAL_ADDRESS", "127.0.0.1:7233"),
 		Namespace:             env("TEMPORAL_NAMESPACE", "default"),
-		TaskQueue:             env("TEMPORAL_TASK_QUEUE", "kedon-fleet"),
-		TaskQueueLLM:          env("TEMPORAL_LLM_TASK_QUEUE", "kedon-llm"),
+		TaskQueue:             env("TEMPORAL_TASK_QUEUE", "sutr-fleet"),
+		TaskQueueLLM:          env("TEMPORAL_LLM_TASK_QUEUE", "sutr-llm"),
 		HTTPAddr:              env("HTTP_ADDR", ":8080"),
-		ChaosCrash:            truthy(os.Getenv("KEDON_CHAOS_CRASH_AFTER_TRANSFER")),
-		BootstrapSchedules:    envBool("KEDON_BOOTSTRAP_SCHEDULES", true),
-		EncryptionKey:         os.Getenv("KEDON_ENCRYPTION_KEY"),
-		WebhookSecret:         os.Getenv("KEDON_WEBHOOK_SECRET"),
-		APIKey:                os.Getenv("KEDON_API_KEY"),
-		AuthTokens:            os.Getenv("KEDON_AUTH_TOKENS"),
-		RequireAuth:           truthy(os.Getenv("KEDON_REQUIRE_AUTH")),
-		AllowUnsignedWebhooks: truthy(os.Getenv("KEDON_ALLOW_UNSIGNED_WEBHOOKS")),
+		ChaosCrash:            truthy(os.Getenv("SUTR_CHAOS_CRASH_AFTER_TRANSFER")),
+		BootstrapSchedules:    envBool("SUTR_BOOTSTRAP_SCHEDULES", true),
+		EncryptionKey:         os.Getenv("SUTR_ENCRYPTION_KEY"),
+		WebhookSecret:         os.Getenv("SUTR_WEBHOOK_SECRET"),
+		APIKey:                os.Getenv("SUTR_API_KEY"),
+		AuthTokens:            os.Getenv("SUTR_AUTH_TOKENS"),
+		RequireAuth:           truthy(os.Getenv("SUTR_REQUIRE_AUTH")),
+		AllowUnsignedWebhooks: truthy(os.Getenv("SUTR_ALLOW_UNSIGNED_WEBHOOKS")),
 		LLMBaseURL:            llmBase,
 		LLMAPIKey:             llmKey,
 		LLMModel:              llmModel,
@@ -64,26 +64,26 @@ func Load() Config {
 
 func resolveLLMConfig() (apiKey, baseURL, model string) {
 	switch {
-	case os.Getenv("KEDON_LLM_API_KEY") != "":
-		return os.Getenv("KEDON_LLM_API_KEY"),
-			env("KEDON_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
-			env("KEDON_LLM_MODEL", "gemini-2.5-flash")
+	case os.Getenv("SUTR_LLM_API_KEY") != "":
+		return os.Getenv("SUTR_LLM_API_KEY"),
+			env("SUTR_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
+			env("SUTR_LLM_MODEL", "gemini-2.5-flash")
 	case os.Getenv("OPENAI_API_KEY") != "":
 		return os.Getenv("OPENAI_API_KEY"),
-			env("KEDON_LLM_BASE_URL", "https://api.openai.com/v1"),
-			env("KEDON_LLM_MODEL", "gpt-4o-mini")
+			env("SUTR_LLM_BASE_URL", "https://api.openai.com/v1"),
+			env("SUTR_LLM_MODEL", "gpt-4o-mini")
 	case os.Getenv("GEMINI_API_KEY") != "":
 		return os.Getenv("GEMINI_API_KEY"),
-			env("KEDON_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
-			env("KEDON_LLM_MODEL", "gemini-2.5-flash")
+			env("SUTR_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
+			env("SUTR_LLM_MODEL", "gemini-2.5-flash")
 	case os.Getenv("GROQ_API_KEY") != "":
 		return os.Getenv("GROQ_API_KEY"),
-			env("KEDON_LLM_BASE_URL", "https://api.groq.com/openai/v1"),
-			env("KEDON_LLM_MODEL", "llama-3.3-70b-versatile")
+			env("SUTR_LLM_BASE_URL", "https://api.groq.com/openai/v1"),
+			env("SUTR_LLM_MODEL", "llama-3.3-70b-versatile")
 	default:
 		return "",
-			env("KEDON_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
-			env("KEDON_LLM_MODEL", "gemini-2.5-flash")
+			env("SUTR_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
+			env("SUTR_LLM_MODEL", "gemini-2.5-flash")
 	}
 }
 

@@ -96,7 +96,7 @@ export function NewOrderDialog({
       {...({ closedby: "any" } as Record<string, string>)}
       aria-labelledby="new-order-title"
       onClose={onClose}
-      className="kedon-modal m-auto w-[min(480px,calc(100dvw-32px))] overflow-hidden rounded-[22px] border border-[#DEDDD8] bg-white p-0 text-[#0E0E10] shadow-[0_24px_70px_rgba(14,14,16,0.18)]"
+      className="sutr-modal m-auto w-[min(480px,calc(100dvw-32px))] overflow-hidden rounded-[22px] border border-[#DEDDD8] bg-white p-0 text-[#0E0E10] shadow-[0_24px_70px_rgba(14,14,16,0.18)]"
     >
       <div className="flex items-start justify-between gap-4 border-b border-[#EFECE6] bg-[#FAF9F7] px-6 py-5">
         <div>

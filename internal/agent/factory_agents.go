@@ -8,8 +8,8 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/AryaMajumder38/kedon-agent/internal/domain"
-	"github.com/AryaMajumder38/kedon-agent/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 )
 
 // FactoryAgents wraps the bounded LLM runner and the read-only Postgres toolset.
@@ -136,7 +136,7 @@ func (f *FactoryAgents) readOnlyTools(tenantID string) []Tool {
 	}
 }
 
-const triageSystemPrompt = `You are Kedon's Exception Triage Agent for an Indian garment factory.
+const triageSystemPrompt = `You are Sutr's Exception Triage Agent for an Indian garment factory.
 A work order lot is overdue. First inspect karigar candidates and long-term memories using your read-only tools.
 Then return ONLY a JSON object with:
 {
@@ -240,7 +240,7 @@ func (f *FactoryAgents) heuristicTriage(ctx context.Context, req TriageRequest, 
 	}, nil
 }
 
-const commsSystemPrompt = `You are Kedon's Comms Agent for an Indian garment factory.
+const commsSystemPrompt = `You are Sutr's Comms Agent for an Indian garment factory.
 Recall memories about the recipient first, then write a short, respectful, natural Hinglish WhatsApp message (1-2 sentences, no fluff).
 Return ONLY JSON: {"body": "..."}`
 

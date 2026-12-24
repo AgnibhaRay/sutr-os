@@ -54,7 +54,7 @@ export function HandoffEdge({
                 : undefined,
           transition: "stroke 250ms ease, stroke-width 250ms ease",
         }}
-        className={active ? "kedon-edge-flow" : undefined}
+        className={active ? "sutr-edge-flow" : undefined}
       />
 
       {active && (

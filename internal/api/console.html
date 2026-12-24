@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kedon · Fleet Console</title>
+<title>Sutr · Fleet Console</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap">
@@ -139,7 +139,7 @@ td.r,th.r{text-align:right}
   <div class="brand">
     <span class="dot" aria-hidden="true"></span>
     <div>
-      <h1>kedon <span class="sub">fleet console</span></h1>
+      <h1>sutr <span class="sub">fleet console</span></h1>
       <div class="running mono" id="factory">CONNECTING…</div>
     </div>
   </div>
@@ -226,7 +226,7 @@ td.r,th.r{text-align:right}
           <label>WhatsApp message (Hinglish is fine)
             <textarea name="text" required placeholder="Rafiq ne M0052 ke 110 kurte wapas diye, 2 kharab"></textarea>
           </label>
-          <button class="primary" type="submit">Send to Kedon</button>
+          <button class="primary" type="submit">Send to Sutr</button>
           <div class="status-line" id="inbox-status" role="status"></div>
         </form>
       </section>
@@ -374,7 +374,7 @@ function announce(msg) { const a = $('announcer'); a.textContent = ''; setTimeou
 function renderNeeds(list) {
   $('needs-count').textContent = list.length;
   $('needs-panel').classList.toggle('has', list.length > 0);
-  if (!firstLoad) for (const e of list) if (!seenEsc.has(e.id)) announce(`Kedon needs you: ${e.question}`);
+  if (!firstLoad) for (const e of list) if (!seenEsc.has(e.id)) announce(`Sutr needs you: ${e.question}`);
   list.forEach(e => seenEsc.add(e.id));
   const root = $('needs');
   if (!list.length) { root.replaceChildren(h('p', { class: 'empty' }, 'Nothing. The fleet is handling everything.')); return; }
@@ -538,7 +538,7 @@ async function refresh() {
     const r = await fetch(`${API}/dashboard`);
     if (!r.ok) throw new Error(await r.text());
     const d = await r.json();
-    $('factory').textContent = `KEDON IS RUNNING · ${d.tenant.name.toUpperCase()}`;
+    $('factory').textContent = `SUTR IS RUNNING · ${d.tenant.name.toUpperCase()}`;
     const s = d.stats;
     $('s-orders').textContent = s.active_orders; $('s-lots').textContent = s.open_lots;
     $('s-paid').textContent = rs(s.paid_paise); $('s-found').textContent = rs(s.leaks_found_paise);

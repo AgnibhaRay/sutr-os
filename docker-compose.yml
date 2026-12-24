@@ -2,16 +2,16 @@ services:
   postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: kedon
-      POSTGRES_PASSWORD: kedon
-      POSTGRES_DB: kedon
+      POSTGRES_USER: sutr
+      POSTGRES_PASSWORD: sutr
+      POSTGRES_DB: sutr
     ports:
       - "127.0.0.1:5433:5432"
     volumes:
       - ./migrations:/docker-entrypoint-initdb.d:ro
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U kedon -d kedon"]
+      test: ["CMD-SHELL", "pg_isready -U sutr -d sutr"]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -37,17 +37,17 @@ services:
       temporal:
         condition: service_started
     environment:
-      DATABASE_URL: postgres://kedon:kedon@postgres:5432/kedon?sslmode=disable
+      DATABASE_URL: postgres://sutr:sutr@postgres:5432/sutr?sslmode=disable
       TEMPORAL_ADDRESS: temporal:7233
       HTTP_ADDR: ":8080"
-      KEDON_LLM_API_KEY: ${KEDON_LLM_API_KEY:-}
-      KEDON_LLM_BASE_URL: ${KEDON_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
-      KEDON_LLM_MODEL: ${KEDON_LLM_MODEL:-gemini-2.5-flash}
-      KEDON_ENCRYPTION_KEY: ${KEDON_ENCRYPTION_KEY:-}
-      KEDON_API_KEY: ${KEDON_API_KEY:-}
-      KEDON_AUTH_TOKENS: ${KEDON_AUTH_TOKENS:-}
-      KEDON_REQUIRE_AUTH: ${KEDON_REQUIRE_AUTH:-false}
-      KEDON_WEBHOOK_SECRET: ${KEDON_WEBHOOK_SECRET:-}
+      SUTR_LLM_API_KEY: ${SUTR_LLM_API_KEY:-}
+      SUTR_LLM_BASE_URL: ${SUTR_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
+      SUTR_LLM_MODEL: ${SUTR_LLM_MODEL:-gemini-2.5-flash}
+      SUTR_ENCRYPTION_KEY: ${SUTR_ENCRYPTION_KEY:-}
+      SUTR_API_KEY: ${SUTR_API_KEY:-}
+      SUTR_AUTH_TOKENS: ${SUTR_AUTH_TOKENS:-}
+      SUTR_REQUIRE_AUTH: ${SUTR_REQUIRE_AUTH:-false}
+      SUTR_WEBHOOK_SECRET: ${SUTR_WEBHOOK_SECRET:-}
     ports:
       - "127.0.0.1:8080:8080"
     restart: unless-stopped
@@ -62,15 +62,15 @@ services:
       temporal:
         condition: service_started
     environment:
-      DATABASE_URL: postgres://kedon:kedon@postgres:5432/kedon?sslmode=disable
+      DATABASE_URL: postgres://sutr:sutr@postgres:5432/sutr?sslmode=disable
       TEMPORAL_ADDRESS: temporal:7233
-      KEDON_CHAOS_CRASH_AFTER_TRANSFER: ${KEDON_CHAOS_CRASH_AFTER_TRANSFER:-false}
-      KEDON_LLM_API_KEY: ${KEDON_LLM_API_KEY:-}
-      KEDON_LLM_BASE_URL: ${KEDON_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
-      KEDON_LLM_MODEL: ${KEDON_LLM_MODEL:-gemini-2.5-flash}
-      KEDON_ENCRYPTION_KEY: ${KEDON_ENCRYPTION_KEY:-}
-      KEDON_BOOTSTRAP_SCHEDULES: ${KEDON_BOOTSTRAP_SCHEDULES:-true}
-      TEMPORAL_LLM_TASK_QUEUE: ${TEMPORAL_LLM_TASK_QUEUE:-kedon-llm}
+      SUTR_CHAOS_CRASH_AFTER_TRANSFER: ${SUTR_CHAOS_CRASH_AFTER_TRANSFER:-false}
+      SUTR_LLM_API_KEY: ${SUTR_LLM_API_KEY:-}
+      SUTR_LLM_BASE_URL: ${SUTR_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
+      SUTR_LLM_MODEL: ${SUTR_LLM_MODEL:-gemini-2.5-flash}
+      SUTR_ENCRYPTION_KEY: ${SUTR_ENCRYPTION_KEY:-}
+      SUTR_BOOTSTRAP_SCHEDULES: ${SUTR_BOOTSTRAP_SCHEDULES:-true}
+      TEMPORAL_LLM_TASK_QUEUE: ${TEMPORAL_LLM_TASK_QUEUE:-sutr-llm}
       LLM_ACTIVITIES_PER_SECOND: ${LLM_ACTIVITIES_PER_SECOND:-10}
     restart: unless-stopped
 
@@ -79,12 +79,12 @@ services:
     build:
       context: ./web
       args:
-        KEDON_API_URL: http://api:8080
+        SUTR_API_URL: http://api:8080
     profiles: ["full", "demo"]
     depends_on:
       - api
     environment:
-      KEDON_API_URL: http://api:8080
+      SUTR_API_URL: http://api:8080
       HOSTNAME: "0.0.0.0"
       PORT: "3000"
     ports:

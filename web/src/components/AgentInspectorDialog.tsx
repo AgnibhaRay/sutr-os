@@ -114,7 +114,7 @@ export function AgentInspectorDialog({
       {...({ closedby: "any" } as Record<string, string>)}
       aria-labelledby="inspector-title"
       onClose={onClose}
-      className="kedon-modal m-auto w-[min(680px,calc(100dvw-32px))] max-h-[min(84dvb,760px)] overflow-hidden rounded-[22px] border border-[#DEDDD8] bg-white p-0 text-[#0E0E10] shadow-[0_24px_70px_rgba(14,14,16,0.18)] open:grid open:grid-rows-[auto_1fr_auto]"
+      className="sutr-modal m-auto w-[min(680px,calc(100dvw-32px))] max-h-[min(84dvb,760px)] overflow-hidden rounded-[22px] border border-[#DEDDD8] bg-white p-0 text-[#0E0E10] shadow-[0_24px_70px_rgba(14,14,16,0.18)] open:grid open:grid-rows-[auto_1fr_auto]"
     >
       <div className="flex items-start justify-between gap-4 border-b border-[#EFECE6] bg-[#FAF9F7] px-6 py-5">
         <div>
@@ -141,7 +141,7 @@ export function AgentInspectorDialog({
         </form>
       </div>
 
-      <div className="kedon-scroll grid content-start gap-6 overflow-y-auto px-6 py-5">
+      <div className="sutr-scroll grid content-start gap-6 overflow-y-auto px-6 py-5">
         {spec && (
           <section>
             <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">

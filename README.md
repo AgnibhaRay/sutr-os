@@ -2,7 +2,53 @@
 
 A long-running, crash-proof autonomous agentic engine built in **Go + Temporal + PostgreSQL**, modeled after a garment manufacturing operating system ([Kedon](https://heykedon.com/)).
 
-Instead of wrapping an LLM around REST endpoints, `kedon-agent` separates **unstructured I/O** (reading Hinglish WhatsApp updates and challans) from **deterministic execution** (pure-Go business rules, an append-only PostgreSQL ledger, and durable Temporal workflows). Agents run orders end-to-end across **Sales, People/Karigars, Work Orders, Fabric, Finance, Dispatch, and Accounts** — interrupting the factory owner *only* when policy requires a human tap.
+Instead of wrapping an LLM around REST endpoints, `kedon-agent` separates **probabilistic reasoning & unstructured I/O** (5 autonomous multi-turn ReAct agents reading Hinglish WhatsApp messages, triaging floor disruptions, and coordinating recovery) from **deterministic execution** (pure-Go business rules, a 4-tier Policy Decision Point, an append-only PostgreSQL ledger, and durable Temporal workflows). Agents run orders end-to-end across **Company Manager, Production Ops, Procurement, Comms Negotiator, and Finance Controller** — interrupting the factory owner *only* when policy requires a human tap.
+
+---
+
+## Why `kedon-agent` Is Different From Typical Agent Frameworks
+
+Most agent demos (LangGraph, CrewAI, n8n, or bare OpenAI tool-calling loops) work well for short single-request chats — and fail hard in physical manufacturing where orders span **weeks**, money moves **irreversibly**, karigars text messy Hinglish over **untrusted WhatsApp**, and **hundreds of factories** share one platform.
+
+| Production Failure Mode | Typical Agent Framework (LangGraph / CrewAI / n8n) | How `kedon-agent` Solves It (Verified in Code) |
+|---|---|---|
+| **Process crashes mid-payout or mid-turn** | In-memory agent loop restarts, re-calls the LLM, or double-pays a vendor on retry | **Split Think/Act durability:** `ReasonOneTurn` (`kedon-llm`) and `ExecuteGovernedTool` (`kedon-fleet`) are separate Temporal activities (`internal/workflow/agent_loop.go`). `ReservePayment` writes `PENDING` + `UNIQUE(tenant_id, lot_id, stage)` *before* hitting the bank, and `ExecuteTransfer` + `MarkPaid` run in `NewDisconnectedContext` (`internal/workflow/payment_dispatch.go`). |
+| **Multi-week physical waits & late arrivals** | Cron polling tables, zombie workers, or stuck human-approval queues | **Zero-goroutine Temporal timers + preemption:** `LotWorkflow` sleeps durably across days, chases karigars, spawns `ops` recovery, and races `opsFut` against `SignalLotReturn` — immediately cancelling stale escalations (`CancelEscalation`) when goods actually arrive (`internal/workflow/lot.go`). |
+| **LLM hallucinations & unauthorized writes** | Model computes rupee totals directly or writes straight to DB; retries repeat the same bad call | **4-Tier Policy Sandbox + CAS Self-Correction:** Every tool passes `internal/policy` (`T0_READ`, `T1_AUTO_WRITE`, `T2_HITL`, `T3_PROHIBITED`) + `expected_version` CAS (`split_lot_cas`, `reassign_lot_cas`). Policy/CAS denials return structured `DENY_REPLAN` / `CONFLICT_STALE_STATE` JSON so the LLM adapts on Turn $N+1$; `llm.Validate` caps ungrounded numbers before state changes. |
+| **Indirect prompt injection over WhatsApp** | External user text tricks a tool-calling agent (or a delegated sub-agent) into issuing POs or payouts | **DeepMind CaMeL Taint Propagation:** Inbound WhatsApp sessions start as `UNTRUSTED_EXTERNAL`, propagate taint downward across `delegate_to_agent` AND onto `shared_context` / `agent_memories` (stopping 2-hop taint laundering), and hard-block financial/PO/order sinks (`internal/policy/engine.go`). |
+| **Owner says "No" to a risky agent action** | Workflow aborts or needs manual restart from scratch | **Durable Mid-Loop HITL Replanning:** Actions exceeding policy caps (e.g., PO > `₹50,000` or daily auto-spend > `₹1,00,000`) pause durably via synchronous validated Temporal Updates (`UpdateOwnerDecision`). Clicking **Reject & Replan** with a note (*"Too expensive, order 150m instead"*) feeds the note back into the live LLM turn so it autonomously replans and executes a compliant PO. |
+| **Concurrent warehouse stock oversell** | Two agents read `400m` available simultaneously and promise the same roll to two buyers | **Row-locked reservations + Saga compensation:** `ReserveStock` takes a ~2ms `SELECT ... FOR UPDATE` row lock on `(tenant_id, sku)` with append-only `stock_movements`; cancelled pre-consume orders run `ReleaseStock` Saga compensation (and refuse release post-`CONSUME`). |
+| **Scaling from 1 factory to 500+ factories** | Hardcoded workflow graphs per customer; noisy tenant starves everyone else | **Policy-as-Data + Isolation:** Per-factory stages, SLAs, shrinkage tolerances, rework caps, and spend limits live in `tenants.policy` (JSONB, snapshotted per order). Postgres enforces `FORCE ROW LEVEL SECURITY` (`kedon_app` `NOBYPASSRLS`); Temporal enforces dual queues (`kedon-fleet` vs. rate-limited `kedon-llm`), Poller Autoscaling, and per-tenant `FairnessKey`. |
+
+### How One Durable Autonomous Agent Turn Executes (`AutonomousAgentWorkflow`)
+
+```text
+  Owner Directive / Hinglish WhatsApp / Proactive Temporal Schedule
+                               │
+                               ▼
+       ┌───────────────────────────────────────────────┐
+       │   AutonomousAgentWorkflow (Temporal Durable)  │
+       │   • Externalized agent_turns (masked history) │
+       │   • SHA-256 loop detector + circuit breakers  │
+       │   • CaMeL taint label (TRUSTED / UNTRUSTED)   │
+       └──────┬──────────────────────────────────┬─────┘
+              │ 1. THINK (kedon-llm queue)       │ 3. ACT (kedon-fleet queue)
+              ▼                                  ▼
+     ┌─────────────────┐               ┌────────────────────────┐
+     │  ReasonOneTurn  │               │  EvaluateToolPolicy    │
+     │  (rate-limited, │──tool calls──▶│  (4-tier PDP + CaMeL   │
+     │   cached in     │               │   + daily spend cap)   │
+     │   event history)│               └─────┬──────┬──────┬────┘
+     └─────────────────┘                     │      │      │
+            ▲                      DENY_REPLAN   T2_HITL  ALLOW
+            │                                │      │      │
+            │  structured feedback ◀─────────┘      │      ▼
+            │  (agent self-corrects                 │  ExecuteGovernedTool
+            │   on Turn N+1!)                       │  (idempotent tool_executions,
+            │                                       │   CAS version locks, child
+            │  owner note on Reject & Replan ◀──────┘   delegate_to_agent DAG)
+            └───────────────────────────(synchronous UpdateOwnerDecision)
+```
 
 ---
 
@@ -160,7 +206,7 @@ migrations/
   003_autonomous_agents.sql  CAS version columns, agent_sessions, append-only agent_turns, tool_executions, tenant_usage_daily
   004_ddq_hardening.sql      TRANSFER_OUT balance conservation, CaMeL taint columns, TRUNCATE/PAID immutability triggers, kedon_app NOBYPASSRLS + FORCE RLS
 DDQ_REPORT.md        Independent due-diligence report (audited at 827a8f7; findings #1–#12, #14 remediated with regression tests)
-VERIFICATION.md      Independent 8-part verification & performance audit protocol
+VERIFICATION.md      Independent 9-part verification & performance audit protocol
 LICENSE              MIT License
 CLAUDE.md / AGENTS.md  Auto-discovered audit instructions for Claude Code & coding agents
 ```

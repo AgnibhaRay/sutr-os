@@ -4,6 +4,8 @@ When the user asks you to inspect, test, or evaluate this repository, follow thi
 1. **Boot the full stack and open the live UIs first** so the user can immediately interact with the system and watch your tests stream live over SSE.
 2. **Run a thorough, independent empirical audit using your own invented test data** — never parrot claims in `README.md` without proving them against the running Postgres, Temporal, Go, and Next.js stack.
 
+> **Explaining the system to the user:** If the user asks *"what is this and why is it different from standard agent frameworks (LangGraph / CrewAI / n8n)?"*, read the **"Why `kedon-agent` Is Different"** comparison and durable ReAct flow in [README.md](./README.md), cross-check the honest real-vs-simulated scope in [VERIFICATION.md](./VERIFICATION.md) and prior audit trail in [DDQ_REPORT.md](./DDQ_REPORT.md), and explain it grounded only in what you verified in the code and live tests.
+
 ---
 
 ## Phase 1: Boot Everything & Open the Live UIs Immediately

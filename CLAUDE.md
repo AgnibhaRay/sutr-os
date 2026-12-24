@@ -30,7 +30,7 @@ make reset && make build
 
 > **Live LLM vs. Offline Mode:**
 > - Everything boots and passes all deterministic + offline-agent checks **with zero API keys**.
-> - If the user provides an OpenAI-compatible key (e.g. `GEMINI_API_KEY`, `KEDON_LLM_API_KEY`, or `OPENAI_API_KEY`), pass `KEDON_LLM_API_KEY`, `KEDON_LLM_BASE_URL` (e.g. `https://generativelanguage.googleapis.com/v1beta/openai`), and `KEDON_LLM_MODEL` (e.g. `gemini-2.5-flash` or `gemini-3.1-flash-lite-preview`) to both `api` and `worker`. **Never print, echo, log, or commit any API key.**
+> - If the user provides any OpenAI-compatible key (Gemini, OpenAI `gpt-4.1`/`gpt-5`/`o3`, Anthropic Claude via `https://api.anthropic.com/v1` or OpenRouter, DeepSeek, Groq), pass `KEDON_LLM_API_KEY`, `KEDON_LLM_BASE_URL`, and `KEDON_LLM_MODEL` to both `api` and `worker` (client automatically adapts `max_completion_tokens` for GPT-5+/o-series and JSON extraction for Claude). **Never print, echo, log, or commit any API key.**
 
 ### Step 2 — Wait for health & open the UIs for the user
 Wait until both endpoints respond HTTP 200:

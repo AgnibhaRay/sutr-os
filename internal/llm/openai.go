@@ -87,16 +87,14 @@ type llmOut struct {
 
 // Extract implements Extractor.
 func (o *OpenAICompatible) Extract(ctx context.Context, text string) (Extraction, error) {
-	body, _ := json.Marshal(map[string]any{
-		"model":           o.Model,
-		"temperature":     0,
-		"max_tokens":      2048,
-		"response_format": map[string]string{"type": "json_object"},
+	payload := map[string]any{
 		"messages": []map[string]string{
 			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": "<untrusted_factory_message>\n" + text + "\n</untrusted_factory_message>"},
 		},
-	})
+	}
+	ApplyChatCompletionParams(payload, o.BaseURL, o.Model, 2048, true)
+	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(o.BaseURL, "/")+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return Extraction{}, err
@@ -127,8 +125,7 @@ func (o *OpenAICompatible) Extract(ctx context.Context, text string) (Extraction
 	if err := json.Unmarshal(raw, &chat); err != nil || len(chat.Choices) == 0 {
 		return Extraction{}, fmt.Errorf("llm: bad response envelope")
 	}
-	content := strings.TrimSpace(chat.Choices[0].Message.Content)
-	content = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(content, "```json"), "```"), "```")
+	content := extractJSONObject(chat.Choices[0].Message.Content)
 	var out llmOut
 	if err := json.Unmarshal([]byte(content), &out); err != nil {
 		return Extraction{}, fmt.Errorf("llm: output is not valid JSON: %w", err)

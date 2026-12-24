@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/AryaMajumder38/kedon-agent/internal/llm"
 )
 
 // ErrMaxStepsExceeded stops runaway LLM loops cleanly.
@@ -153,11 +155,9 @@ func (r *Runner) RunWithUsage(ctx context.Context, systemPrompt, userPrompt stri
 			r.OnStep(ctx, step)
 		}
 		payload := map[string]any{
-			"model":       r.Model,
-			"temperature": 0,
-			"max_tokens":  maxTokens,
-			"messages":    msgs,
+			"messages": msgs,
 		}
+		llm.ApplyChatCompletionParams(payload, r.BaseURL, r.Model, maxTokens, false)
 		if len(toolDefs) > 0 && step < maxSteps {
 			payload["tools"] = toolDefs
 		}

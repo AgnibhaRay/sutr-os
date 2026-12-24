@@ -97,3 +97,44 @@ func TestRunner_EnforcesMaxStepsOnRunawayModel(t *testing.T) {
 		t.Fatalf("expected strictly 3 bounded steps, got %d", len(trace))
 	}
 }
+
+func TestOpenAITurnReasoner_GPT5AndClaudeCompatibility(t *testing.T) {
+	var seen map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = nil
+		_ = json.NewDecoder(r.Body).Decode(&seen)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{"role": "assistant", "content": "Done."},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	// 1. GPT-5 / o3 reasoning model: uses max_completion_tokens, omits max_tokens & temperature.
+	reasoner5 := &OpenAITurnReasoner{BaseURL: srv.URL, APIKey: "k", Model: "gpt-5"}
+	if _, err := reasoner5.ReasonOneTurn(context.Background(), TurnRequest{SystemPrompt: "sys", MaxTokens: 1024}); err != nil {
+		t.Fatalf("gpt-5 turn failed: %v", err)
+	}
+	if _, ok := seen["max_completion_tokens"]; !ok {
+		t.Fatalf("expected max_completion_tokens for gpt-5, got %+v", seen)
+	}
+	if _, hasOld := seen["max_tokens"]; hasOld {
+		t.Fatalf("must omit max_tokens for gpt-5, got %+v", seen)
+	}
+	if _, hasTemp := seen["temperature"]; hasTemp {
+		t.Fatalf("must omit temperature for gpt-5, got %+v", seen)
+	}
+
+	// 2. Claude / Gemini / GPT-4.1: uses max_tokens + temperature=0.
+	reasonerClaude := &OpenAITurnReasoner{BaseURL: srv.URL, APIKey: "k", Model: "claude-sonnet-4-5"}
+	if _, err := reasonerClaude.ReasonOneTurn(context.Background(), TurnRequest{SystemPrompt: "sys", MaxTokens: 1024}); err != nil {
+		t.Fatalf("claude turn failed: %v", err)
+	}
+	if _, ok := seen["max_tokens"]; !ok {
+		t.Fatalf("expected max_tokens for claude-sonnet-4-5, got %+v", seen)
+	}
+	if _, hasNew := seen["max_completion_tokens"]; hasNew {
+		t.Fatalf("must omit max_completion_tokens for claude-sonnet-4-5, got %+v", seen)
+	}
+}

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/AryaMajumder38/kedon-agent/internal/llm"
 )
 
 // Message is one serialized turn in an autonomous agent's conversation history.
@@ -115,11 +117,9 @@ func (r *OpenAITurnReasoner) ReasonOneTurn(ctx context.Context, req TurnRequest)
 	}
 
 	payload := map[string]any{
-		"model":       r.Model,
-		"temperature": 0,
-		"max_tokens":  maxTokens,
-		"messages":    wireMsgs,
+		"messages": wireMsgs,
 	}
+	llm.ApplyChatCompletionParams(payload, r.BaseURL, r.Model, maxTokens, false)
 	if len(req.ToolDefs) > 0 {
 		payload["tools"] = req.ToolDefs
 	}

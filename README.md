@@ -161,10 +161,11 @@ Then open:
 By default, the inbox runs an offline Hinglish rule extractor (`internal/llm/extractor.go`) so the demo runs with zero API keys. Optional production toggles:
 
 ```bash
-# Hosted OpenAI-compatible LLM (Gemini, OpenAI, Groq) with Temporal retries + rule fallback
+# Hosted OpenAI-compatible LLM (Gemini, OpenAI GPT-4.1/GPT-5/o3, Anthropic Claude, DeepSeek, OpenRouter, Groq)
+# Automatically adapts max_completion_tokens for GPT-5+/o1/o3/o4 and omits response_format for Claude.
 export KEDON_LLM_API_KEY="your-key"
-export KEDON_LLM_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai"
-export KEDON_LLM_MODEL="gemini-2.5-flash"
+export KEDON_LLM_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai" # or https://api.openai.com/v1 | https://api.anthropic.com/v1 | https://api.deepseek.com/v1 | https://openrouter.ai/api/v1
+export KEDON_LLM_MODEL="gemini-2.5-flash" # or gpt-5-mini | gpt-4.1-mini | claude-sonnet-4-5 | deepseek-chat
 
 # Zero-trust encryption & HTTP edge guards
 export KEDON_ENCRYPTION_KEY="your-32-byte-secret"       # Client-side AES-256-GCM Temporal PayloadCodec

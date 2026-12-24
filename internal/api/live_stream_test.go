@@ -104,7 +104,7 @@ func TestLiveOrchestration_SnapshotAndSSE(t *testing.T) {
 		}
 	}
 	scancel()
-	if eventLine != "event: orchestration" || !strings.Contains(dataLine, "Meena Garments") {
+	if eventLine != "event: orchestration" || !strings.Contains(dataLine, "Aarav Apparel") {
 		t.Fatalf("unexpected SSE frame: event=%q len(data)=%d", eventLine, len(dataLine))
 	}
 }

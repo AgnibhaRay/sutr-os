@@ -80,7 +80,7 @@ Then open:
 - **Temporal Web UI:** `http://127.0.0.1:8233`
 
 ### What happens in the demo
-`make demo` seeds a Kolkata kurta factory (**Meena Garments**, 1 factory day compressed to 6s), places a 200-kurta order for **Sohan Exports**, and launches a black-box karigar/buyer simulator (`cmd/sim`) speaking Hinglish over the public inbox webhook:
+`make demo` seeds a Jaipur kurta factory (**Aarav Apparel**, 1 factory day compressed to 6s), places a 200-kurta order for **Sohan Exports**, and launches a black-box karigar/buyer simulator (`cmd/sim`) speaking Hinglish over the public inbox webhook:
 
 1. **Autonomous Order Intake & Planning:** Sales/Order agent prices and schedules the order (`dyeing → stitching → embroidery → finishing → dispatch`). People agent assigns lots by quality and free capacity — automatically skipping **Bablu** (high rework rate) in favor of **Rafiq** and **Salma**.
 2. **💥 Live Chaos Crash During Payout:** When **Maa Tara Dyeing** returns dyed fabric (with normal shrinkage inside the 3% allowance), the Finance agent transfers ₹12,008 and **kills the Go worker (`os.Exit(137)`) before PostgreSQL records `PAID`**. A replacement worker starts automatically, Temporal retries the activity with the saved `idempotency_key`, the bank replays the original UTR without moving money twice, and the ledger closes cleanly.

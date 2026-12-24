@@ -288,7 +288,7 @@ func TestAgentHarness_LivePostgresEndpointsAndSSE(t *testing.T) {
 		}
 	}
 	fcancel()
-	if fevent != "event: fleet" || !strings.Contains(fdata, "Meena Garments") {
+	if fevent != "event: fleet" || !strings.Contains(fdata, "Aarav Apparel") {
 		t.Fatalf("unexpected fleet SSE frame: event=%q data=%q", fevent, fdata)
 	}
 }

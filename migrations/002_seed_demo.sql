@@ -1,7 +1,7 @@
--- Demo factory: a kurta unit in Kolkata. Time is compressed: 1 factory day = 6 seconds.
+-- Demo factory: a kurta unit in Jaipur. Time is compressed: 1 factory day = 6 seconds.
 INSERT INTO tenants (id, name, owner_name, owner_phone, policy) VALUES (
     '11111111-1111-1111-1111-111111111111',
-    'Meena Garments, Kolkata', 'Vikram', '+91-98300-00001',
+    'Aarav Apparel, Jaipur', 'Vikram', '+91-98300-00001',
     '{
       "stages": [
         {"name": "dyeing",     "role": "dyer",        "unit": "METERS", "units_per_piece": 1.6, "rate_paise": 3800, "sla_days": 5, "tolerance_pct": 3,   "max_lots": 1},
@@ -49,4 +49,4 @@ INSERT INTO shared_context (tenant_id, scope, key, author_agent, severity, summa
     ('11111111-1111-1111-1111-111111111111', 'karigar:Bablu',  'quality_watch',   'people',  'WARN', 'Bablu has 75% historical rework (9/12 lots); People Agent deprioritizes him automatically for export orders.', '{"rework_pct":75}'::jsonb);
 
 INSERT INTO agent_messages (tenant_id, thread_id, from_agent, to_agent, topic, body, dedupe_key) VALUES
-    ('11111111-1111-1111-1111-111111111111', 'boot-init', 'manager', 'all', 'shift_start', 'Company Manager online for Meena Garments. Shared context synced across Sales, Fabric, Purchase, People, Work-Order, Finance, Dispatch, and Accounts agents.', 'seed:boot-init');
+    ('11111111-1111-1111-1111-111111111111', 'boot-init', 'manager', 'all', 'shift_start', 'Company Manager online for Aarav Apparel. Shared context synced across Sales, Fabric, Purchase, People, Work-Order, Finance, Dispatch, and Accounts agents.', 'seed:boot-init');

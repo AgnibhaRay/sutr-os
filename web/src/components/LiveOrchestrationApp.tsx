@@ -594,7 +594,7 @@ export function LiveOrchestrationApp() {
           <div>
             <p className="font-[family-name:var(--font-geist-mono)] text-[11px] font-medium uppercase tracking-[0.09em] text-[#001399]">
               SUTR IS RUNNING ·{" "}
-              {(tenantInfo?.name || "Meena Garments, Kolkata").toUpperCase()}
+              {(tenantInfo?.name || "Aarav Apparel, Jaipur").toUpperCase()}
             </p>
             <h1 className="mt-3 text-[44px] leading-[1.01] font-medium tracking-[-0.045em] text-[#0E0E10] sm:text-[56px]">
               Talk to your factory.

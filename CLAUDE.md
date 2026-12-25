@@ -20,6 +20,13 @@ docker compose --profile demo down -v
 docker compose --profile full up --build -d
 ```
 
+**Optional — Sider v2.2 bus (off by default; opt-in profile `sider`):** pushes live-view updates on each Postgres commit instead of per-tab polling, and enables per-tenant rate limits. api and worker start and work the same without it (no `depends_on`), and fall back to polling if it goes down. See [docs/SIDER.md](./docs/SIDER.md).
+```bash
+export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)"   # never print it
+export SUTR_SIDER_ADDR=sider:4000
+docker compose --profile full --profile sider up --build -d
+```
+
 **Option B — Local Go 1.24+ & Node 22+ (recommended if running `go test -race` directly on host):**
 ```bash
 make reset && make build
@@ -27,6 +34,7 @@ make reset && make build
 ./bin/api &
 (cd web && npm install && npm run build && npm run start) &
 ```
+To use Sider with local binaries, start it (`SIDER_AUTH_TOKEN=... docker compose --profile sider up -d sider`, or a local `sider` binary on `127.0.0.1:4000`) and run `./bin/worker` and `./bin/api` with `SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN"`. Optional rate limits (API only, need Sider, fail open): `SUTR_RATE_LLM_PER_MIN`, `SUTR_RATE_INBOX_PER_MIN` (0 = off).
 
 > **Live LLM vs. Offline Mode:**
 > - Everything boots and passes all deterministic + offline-agent checks **with zero API keys**.
@@ -37,7 +45,10 @@ Wait until both endpoints respond HTTP 200:
 ```bash
 until curl -sf http://127.0.0.1:8080/healthz >/dev/null; do sleep 1; done
 until curl -sf -o /dev/null http://127.0.0.1:3000/; do sleep 1; done
+# Only with the sider profile: wait for the container healthcheck (its HTTP port stays inside the container)
+# until [ "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q sider)")" = healthy ]; do sleep 1; done
 ```
+`/healthz` never depends on Sider. With Sider configured but down, the API still serves every view (by polling) and logs one warning per state change.
 
 Then **open the primary UIs in the user's browser** (on macOS: `open http://127.0.0.1:3000 http://127.0.0.1:8080/agents`; on Linux: `xdg-open` if available) and immediately share all live URLs with the user:
 
@@ -57,7 +68,7 @@ Leave the servers running while you execute Phase 2 so the user can watch your l
 
 Read **[VERIFICATION.md](./VERIFICATION.md)** in full and execute its **9-part verification & performance audit protocol**:
 
-1. **Static analysis, Go `-race` tests & Next.js build:** `go vet ./...`, `go test -race -v -count=1 ./internal/...` (all 11 packages against live Postgres, zero skips), and `cd web && npm run typecheck && npm run build`.
+1. **Static analysis, Go `-race` tests & Next.js build:** `go vet ./...`, `go test -race -v -count=1 ./internal/...` (against live Postgres; the real-Sider tests in `internal/sider` and `internal/api` skip unless `SIDER_BIN` points to a Sider 2.2 binary), and `cd web && npm run typecheck && npm run build`.
 2. **Database immutability & constraints:** Attempt illegal `UPDATE`/`DELETE`/`TRUNCATE` on append-only ledgers, duplicate `(tenant_id, lot_id, stage)` payments, and negative stock via `psql`.
 3. **Live mid-payout chaos crash & duplicate bill block:** Run with `SUTR_CHAOS_CRASH_AFTER_TRANSFER=true`, verify worker dies (`exit 137`) post-transfer/pre-`PAID`, replacement worker replays the exact UTR (`replayed=true`), and `COUNT(PAID) == COUNT(mockbank.transfers)`; then send a duplicate vendor bill and confirm zero double-pay + `DUPLICATE_BILL` leak finding.
 4. **Concurrent fabric oversell & Saga cancellation:** Fire 10–20 simultaneous orders against a known SKU balance; prove zero oversell (`FOR UPDATE` row lock) and prove `POST /orders/{id}/cancel` executes `ReleaseStock` cleanly (and refuses release post-`CONSUME`).

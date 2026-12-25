@@ -189,6 +189,9 @@ type feed struct {
 
 	first    chan struct{} // closed after the first build
 	firstErr error         // written before first is closed
+	// firstCancelled: the first build failed while the feed context was
+	// already cancelled (Close, or the last viewer left), not on its own.
+	firstCancelled bool // written before first is closed
 
 	builds atomic.Int64 // full + light builds (tests)
 }
@@ -276,6 +279,7 @@ func (f *feed) run() {
 			delete(f.lv.feeds, f.spec.key)
 		}
 		f.firstErr = res.err
+		f.firstCancelled = f.ctx.Err() != nil // before the deferred cancel
 		close(f.first)
 		f.lv.mu.Unlock()
 		return
@@ -531,7 +535,7 @@ func (s *Server) serveFeed(w http.ResponseWriter, r *http.Request, spec feedSpec
 			writeErr(w, 404, notFoundMsg)
 			return true
 		}
-		if f.ctx.Err() != nil {
+		if f.firstCancelled {
 			// The first build was cancelled by Close (shutdown): abort so
 			// EventSource reconnects instead of giving up on a 500.
 			abortStream()

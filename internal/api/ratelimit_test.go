@@ -66,18 +66,24 @@ func TestRateLimit_RefusalIs429WithRetryAfter(t *testing.T) {
 			t.Fatalf("%s: %d retry=%q %s", r, rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
 		}
 	}
-	rec := post(t, h, "/v1/tenants/"+tenantA+"/inbox", `{"text":"hi"}`, nil)
-	if rec.Code != 429 || rec.Header().Get("Retry-After") != "2" {
+	// Auth off and no webhook secret: inbox callers are unverified, so the
+	// inbox limit does not apply (TestRateLimit_InboxSkippedForUnverifiedCallers
+	// covers the verified inbox key and limit).
+	rec := post(t, h, "/v1/tenants/"+tenantA+"/inbox", `{}`, nil)
+	if rec.Code != 400 {
 		t.Fatalf("inbox: %d %s", rec.Code, rec.Body.String())
 	}
 	want := []string{"sutr:rl:" + tenantA + ":llm", "sutr:rl:" + tenantA + ":llm", "sutr:rl:" + tenantA + ":llm",
-		"sutr:rl:" + tenantA + ":llm", "sutr:rl:" + tenantA + ":inbox"}
+		"sutr:rl:" + tenantA + ":llm"}
+	if len(fl.keys) != len(want) {
+		t.Fatalf("keys %v", fl.keys)
+	}
 	for i, k := range want {
 		if fl.keys[i] != k {
 			t.Fatalf("key %d = %q, want %q", i, fl.keys[i], k)
 		}
 	}
-	if fl.limits[0] != 5 || fl.limits[4] != 7 {
+	if fl.limits[0] != 5 {
 		t.Fatalf("limits %v", fl.limits)
 	}
 	// Sub-second retry rounds up to 1.
@@ -98,7 +104,7 @@ func TestRateLimit_AllowedReachesHandler(t *testing.T) {
 	if rec := post(t, h, "/v1/tenants/"+tenantA+"/inbox", `{}`, nil); rec.Code != 400 || !strings.Contains(rec.Body.String(), "text is required") {
 		t.Fatalf("inbox: %d %s", rec.Code, rec.Body.String())
 	}
-	if fl.calls() != 2 {
+	if fl.calls() != 1 { // /ask only: the unverified inbox caller is not counted
 		t.Fatalf("limiter calls %d", fl.calls())
 	}
 }
@@ -197,5 +203,43 @@ func TestRateLimit_LimiterErrorFailsOpen(t *testing.T) {
 		if el := time.Since(start); el > 2*time.Second {
 			t.Fatalf("fail-open too slow: %v", el)
 		}
+	}
+}
+
+// The /inbox limit counts only verified callers (HMAC or Bearer). With
+// unsigned webhooks allowed, or auth off and no secret, nobody is verified,
+// so the limit is skipped and anonymous floods cannot burn the quota.
+func TestRateLimit_InboxSkippedForUnverifiedCallers(t *testing.T) {
+	tokens := map[string]AuthPrincipal{"tok-a": {TenantID: tenantA, Role: "owner"}}
+	for name, opts := range map[string]Options{
+		"unsigned-allowed": {RateInboxPerMin: 1, AllowUnsignedWebhooks: true, AuthTokens: tokens},
+		"auth-off":         {RateInboxPerMin: 1},
+	} {
+		srv := NewServer(opts)
+		fl := &fakeLimiter{allowed: false, retry: time.Second}
+		srv.limiter = fl
+		h := srv.Routes()
+		for i := 0; i < 3; i++ {
+			// `{}` stops at the "text is required" check after the limit.
+			if rec := post(t, h, "/v1/tenants/"+tenantA+"/inbox", `{}`, nil); rec.Code != 400 {
+				t.Fatalf("%s: %d %s", name, rec.Code, rec.Body.String())
+			}
+		}
+		if fl.calls() != 0 {
+			t.Fatalf("%s: limiter called %d times for unverified callers", name, fl.calls())
+		}
+	}
+	// A verified (HMAC) caller is still limited under the inbox key.
+	secret := "s3cret"
+	srv := NewServer(Options{RateInboxPerMin: 7, WebhookSecret: secret, AllowUnsignedWebhooks: true})
+	fl := &fakeLimiter{allowed: false, retry: time.Second}
+	srv.limiter = fl
+	body := `{"text":"hello"}`
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(body))
+	rec := post(t, srv.Routes(), "/v1/tenants/"+strings.ToUpper(tenantA)+"/inbox", body,
+		map[string]string{"X-Hub-Signature-256": "sha256=" + hex.EncodeToString(mac.Sum(nil))})
+	if rec.Code != 429 || fl.calls() != 1 || fl.keys[0] != "sutr:rl:"+tenantA+":inbox" || fl.limits[0] != 7 {
+		t.Fatalf("verified: %d calls=%d keys=%v limits=%v", rec.Code, fl.calls(), fl.keys, fl.limits)
 	}
 }

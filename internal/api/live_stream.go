@@ -57,6 +57,7 @@ func (s *Server) getLiveSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	snap, err := s.buildLiveOrchestrationSnapshot(r.Context(), r.PathValue("tenant"))
 	if errors.Is(err, ledger.ErrNotFound) {
+		s.live.oldPathNotFound(r.PathValue("tenant"))
 		writeErr(w, 404, "unknown tenant")
 		return
 	}

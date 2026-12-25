@@ -44,7 +44,9 @@ func (s *Server) rateLimitFor(group string) int {
 // allowRate counts the request against the tenant's group quota. It writes a
 // 429 and returns false when the quota is exhausted. Call it only after
 // authentication (s.auth, or the inbox HMAC/Bearer check) so an
-// unauthenticated caller cannot burn a tenant's quota.
+// unauthenticated caller cannot burn a tenant's quota. /inbox calls it only
+// for verified callers: with unsigned webhooks allowed, or auth off and no
+// webhook secret, the inbox limit does not apply.
 func (s *Server) allowRate(w http.ResponseWriter, r *http.Request, group string) bool {
 	limit := s.rateLimitFor(group)
 	if s.limiter == nil || limit <= 0 {

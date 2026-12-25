@@ -18,19 +18,41 @@ import (
 //
 // Change events are hints only (ids, no row data). Every consumer reloads
 // from Postgres; a missed hint only delays a refresh until the safety poll.
+//
+// A signal counts as live only while its subscription is up AND the local
+// bus's command side is healthy (changeSource.Healthy). The API's own commits
+// are also applied locally and synchronously (Server.WrapChangeSink), so a
+// read right after the API's own write never sees a pre-write cache entry.
+// Hints lost only in another process (the worker) cannot be detected here;
+// the feeds' live safety interval bounds that lag.
+//
+// Generations come from one hub-wide counter, so they never go backwards for
+// a tenant, even when its signal lingers out and is created again while an
+// older cache entry still exists.
 
 const (
 	defaultHubLinger = 60 * time.Second
+	// defaultHubMaxTenants caps the subscribed tenants per process. Past
+	// the cap acquire hands out a never-live signal without a subscription,
+	// so those callers poll Postgres like the pre-Sider path.
+	defaultHubMaxTenants = 1024
 	// hubRetryEvery is how long a signal waits before subscribing again after
 	// SubscribeTenant failed or the event stream ended unexpectedly. Feeds poll
 	// Postgres at the old interval meanwhile.
 	hubRetryEvery = 30 * time.Second
+	// hubHealthEvery is how often the hub polls changeSource.Healthy so a
+	// health transition wakes the feeds even when nobody asks live().
+	hubHealthEvery = 250 * time.Millisecond
 )
 
 // changeSource is the subscription side of the change bus. *sider.Bus is
 // adapted by busSource; tests inject a fake.
 type changeSource interface {
 	SubscribeTenant(ctx context.Context, tenant string) (changeSub, error)
+	// Healthy reports whether the local command side (publishing hints) is
+	// working. While false no signal is live: feeds poll and the read cache
+	// is bypassed.
+	Healthy() bool
 }
 
 // changeSub is one tenant subscription.
@@ -53,6 +75,8 @@ func (b busSource) SubscribeTenant(ctx context.Context, tenant string) (changeSu
 	return sub, nil
 }
 
+func (b busSource) Healthy() bool { return b.bus.Healthy() }
+
 type hubError string
 
 func (e hubError) Error() string { return string(e) }
@@ -70,15 +94,79 @@ type hub struct {
 	src    changeSource
 	linger time.Duration
 	retry  time.Duration
+	max    int // subscribed tenants cap; <= 0 means no cap
+	// resyncHook, when set (tests), runs inside EventResync handling between
+	// the gen bump and marking the signal live.
+	resyncHook func(*tenantSignal)
+
+	// genSeq is the hub-wide generation counter (see tenantSignal.bump).
+	genSeq atomic.Uint64
+
+	// lastHealthy is the last src.Healthy value acted on; healthMu
+	// serializes the transitions (gen bump of every signal, then store).
+	healthMu    sync.Mutex
+	lastHealthy atomic.Bool
 
 	mu      sync.Mutex
 	tenants map[string]*tenantSignal
 	closed  bool
+	stopCh  chan struct{} // closed by close; stops the health loop
 	wg      sync.WaitGroup
 }
 
 func newHub(src changeSource, linger time.Duration) *hub {
-	return &hub{src: src, linger: linger, retry: hubRetryEvery, tenants: map[string]*tenantSignal{}}
+	h := &hub{src: src, linger: linger, retry: hubRetryEvery, max: defaultHubMaxTenants,
+		tenants: map[string]*tenantSignal{}, stopCh: make(chan struct{})}
+	h.lastHealthy.Store(true)
+	h.wg.Add(1)
+	go h.healthLoop()
+	return h
+}
+
+// healthy reports src.Healthy. On a transition it first bumps the gen of
+// every signal and wakes their listeners (resync), and only then records
+// the new state, so a caller that sees healthy again also sees gens newer
+// than any cache entry stored before or during the unhealthy period.
+func (h *hub) healthy() bool {
+	if h == nil || h.src == nil {
+		return true
+	}
+	now := h.src.Healthy()
+	if now == h.lastHealthy.Load() {
+		return now
+	}
+	h.healthMu.Lock()
+	defer h.healthMu.Unlock()
+	if now != h.lastHealthy.Load() {
+		h.mu.Lock()
+		sigs := make([]*tenantSignal, 0, len(h.tenants))
+		for _, ts := range h.tenants {
+			sigs = append(sigs, ts)
+		}
+		h.mu.Unlock()
+		for _, ts := range sigs {
+			ts.bump()
+			ts.notify(changes.Change{Tenant: ts.tenant, AllSessions: true}, true)
+		}
+		h.lastHealthy.Store(now)
+	}
+	return now
+}
+
+// healthLoop polls healthy so feeds switch between push and polling soon
+// after the bus health changes, not only at their next timer.
+func (h *hub) healthLoop() {
+	defer h.wg.Done()
+	t := time.NewTicker(hubHealthEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-h.stopCh:
+			return
+		case <-t.C:
+			h.healthy()
+		}
+	}
 }
 
 // tenantSignal is the shared, live view of one tenant's change stream.
@@ -91,8 +179,10 @@ type tenantSignal struct {
 	lingerSeq uint64
 	lingerTmr *time.Timer
 	stopped   bool
+	noLinger  bool          // never built and got ErrNotFound: stop at refs 0
 	stopCh    chan struct{} // closed by stopLocked
 
+	built      atomic.Bool // some build for the tenant succeeded
 	isLive     atomic.Bool
 	generation atomic.Uint64
 
@@ -101,18 +191,45 @@ type tenantSignal struct {
 	nextID    uint64
 }
 
-// live reports whether change hints are currently flowing (after
-// EventResync, before EventDown). When false, consumers poll Postgres.
-func (ts *tenantSignal) live() bool { return ts != nil && ts.isLive.Load() }
+// live reports whether change hints are currently flowing: the subscription
+// is up (after EventResync, before EventDown) and the local bus command side
+// is healthy. When false, consumers poll Postgres and the read cache is
+// neither served nor filled.
+func (ts *tenantSignal) live() bool {
+	return ts != nil && ts.isLive.Load() && ts.h.healthy()
+}
 
-// gen increases on every change, resync and down event of the tenant. A value
-// read before a Postgres read identifies the data version that read can at
-// best reflect.
+// gen increases on every change, resync and down event of the tenant, on
+// every local change (Server.WrapChangeSink) and on bus health transitions.
+// A value read before a Postgres read identifies the data version that read
+// can at best reflect. Values come from the hub-wide counter, so they never
+// go backwards across signal incarnations.
 func (ts *tenantSignal) gen() uint64 {
 	if ts == nil {
 		return 0
 	}
 	return ts.generation.Load()
+}
+
+// bump moves the signal to a fresh hub-wide generation. Concurrent bumps
+// (hub goroutine, local writes, health transitions) keep the larger value,
+// so gen never decreases.
+func (ts *tenantSignal) bump() {
+	n := ts.h.genSeq.Add(1)
+	for {
+		old := ts.generation.Load()
+		if old >= n || ts.generation.CompareAndSwap(old, n) {
+			return
+		}
+	}
+}
+
+// applyChange bumps gen and wakes the listeners for a change of this tenant.
+// It is the path of a received EventChange and of a local change.
+func (ts *tenantSignal) applyChange(c changes.Change) {
+	c.Tenant = ts.tenant
+	ts.bump()
+	ts.notify(c, false)
 }
 
 // listen registers fn and returns a function that removes it.
@@ -141,18 +258,20 @@ func (ts *tenantSignal) notify(c changes.Change, resync bool) {
 }
 
 // acquire returns the tenant's signal (subscribing on first use) and a
-// release func. release is idempotent.
+// release func. release is idempotent. After close, or when the hub already
+// holds max tenants, it returns a signal that is never live and has no
+// subscription, so callers poll Postgres (no error).
 func (h *hub) acquire(tenant string) (*tenantSignal, func()) {
 	key := changes.TenantKey(tenant)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closed {
-		// After Close: a signal that is never live, so callers poll Postgres.
+	ts := h.tenants[key]
+	if h.closed || (ts == nil && h.max > 0 && len(h.tenants) >= h.max) {
 		return &tenantSignal{h: h, tenant: key, listeners: map[uint64]changeListener{}}, func() {}
 	}
-	ts := h.tenants[key]
 	if ts == nil {
 		ts = &tenantSignal{h: h, tenant: key, stopCh: make(chan struct{}), listeners: map[uint64]changeListener{}}
+		ts.generation.Store(h.genSeq.Add(1))
 		h.tenants[key] = ts
 		h.wg.Add(1)
 		go ts.run()
@@ -177,7 +296,7 @@ func (h *hub) release(ts *tenantSignal) {
 	if ts.refs > 0 {
 		return
 	}
-	if h.linger <= 0 {
+	if h.linger <= 0 || ts.noLinger {
 		h.stopLocked(ts)
 		return
 	}
@@ -208,6 +327,52 @@ func (h *hub) stopLocked(ts *tenantSignal) {
 	close(ts.stopCh)
 }
 
+// buildOK records that a build for ts's tenant succeeded (the tenant exists).
+func (h *hub) buildOK(ts *tenantSignal) {
+	if ts.built.Load() {
+		return
+	}
+	h.mu.Lock()
+	ts.built.Store(true)
+	ts.noLinger = false
+	h.mu.Unlock()
+}
+
+// notFound handles a build or old-path read that returned ledger.ErrNotFound
+// for the tenant. A signal that never had a successful build is stopped
+// without linger once its refs reach 0, so requests for unknown tenants do
+// not hold subscriptions.
+func (h *hub) notFound(tenant string) {
+	key := changes.TenantKey(tenant)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ts := h.tenants[key]
+	if ts == nil || ts.built.Load() {
+		return
+	}
+	ts.noLinger = true
+	if ts.refs == 0 {
+		h.stopLocked(ts)
+	}
+}
+
+// localChanged applies a change committed by this process: when the
+// tenant's signal exists it bumps gen and wakes the matching feeds, exactly
+// like a received EventChange. It never creates a signal or subscription.
+func (h *hub) localChanged(c changes.Change) {
+	key := changes.TenantKey(c.Tenant)
+	if key == "" {
+		return
+	}
+	h.mu.Lock()
+	ts := h.tenants[key]
+	h.mu.Unlock()
+	if ts == nil {
+		return
+	}
+	ts.applyChange(c)
+}
+
 // size returns the number of subscribed tenants (tests).
 func (h *hub) size() int {
 	h.mu.Lock()
@@ -223,6 +388,7 @@ func (h *hub) close() {
 		return
 	}
 	h.closed = true
+	close(h.stopCh)
 	for _, ts := range h.tenants {
 		h.stopLocked(ts)
 	}
@@ -267,7 +433,7 @@ func (ts *tenantSignal) run() {
 // markDown sets live=false and bumps gen; it reports whether it was live.
 func (ts *tenantSignal) markDown() bool {
 	was := ts.isLive.Swap(false)
-	ts.generation.Add(1)
+	ts.bump()
 	return was
 }
 
@@ -292,16 +458,20 @@ func (ts *tenantSignal) consume(sub changeSub) {
 				if c.Tenant != "" && changes.TenantKey(c.Tenant) != ts.tenant {
 					continue
 				}
-				c.Tenant = ts.tenant
-				ts.generation.Add(1)
-				ts.notify(c, false)
+				ts.applyChange(c)
 			case sider.EventResync:
+				// Bump before marking live: a reader that sees live==true
+				// then also sees the new gen, never an entry stored while
+				// down.
+				ts.bump()
+				if ts.h.resyncHook != nil {
+					ts.h.resyncHook(ts)
+				}
 				ts.isLive.Store(true)
-				ts.generation.Add(1)
 				ts.notify(changes.Change{Tenant: ts.tenant, AllSessions: true}, true)
 			case sider.EventDown:
 				ts.isLive.Store(false)
-				ts.generation.Add(1)
+				ts.bump()
 				ts.notify(changes.Change{Tenant: ts.tenant, AllSessions: true}, true)
 			}
 		}

@@ -64,7 +64,7 @@ docker compose --profile full up --build -d
 
 # Optional: add Sider v2.2 so live views are pushed on each commit instead of polled
 # (opt-in profile; api/worker start and work the same without it, see docs/SIDER.md):
-# export SIDER_AUTH_TOKEN=$(openssl rand -hex 32) SUTR_SIDER_ADDR=sider:4000
+# export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)" SUTR_SIDER_ADDR=sider:4000
 # docker compose --profile full --profile sider up --build -d
 ```
 
@@ -139,15 +139,19 @@ Then open:
 
 **Live views and the optional Sider bus.** The SSE streams (`/live-stream`, `/agent-stream`,
 `/agent-sessions/{id}/stream`), `/live-snapshot` and `/dashboard` read Postgres. Without Sider each
-open stream polls on its own timer (1–1.5 s). With `SUTR_SIDER_ADDR` set, the ledger store
-publishes an id-only change hint (`sutr:changed:<tenant>`) after each commit; each API process
-keeps one shared feed per tenant (and per agent session) that rebuilds only when a hint arrives or
-a 15 s safety timer fires, and a short-lived per-tenant read cache serves `/live-snapshot` and
-`/dashboard`. Sider also holds
+open stream polls on its own timer (1–1.5 s). With `SUTR_SIDER_ADDR` set, the ledger store publishes
+an id-only change hint (`sutr:changed:<tenant>`) after each commit; each API process keeps one
+shared feed per tenant (and per agent session) that rebuilds only when a hint arrives or a 5 s
+safety timer fires, and a short-lived (2 s) per-tenant read cache serves `/live-snapshot` and
+`/dashboard`. Each API process invalidates that cache for its own writes before the write returns,
+so a read right after a write on the same process never sees the old state. Sider also holds
 fixed-window per-tenant rate counters for `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`
-and `/inbox`. Postgres and Temporal stay the source of truth: no snapshot or PII goes into Sider,
-nothing about money, stock, approvals or budgets depends on it, and if it is down or slow every path
-falls back to the pre-Sider polling. Details: [docs/SIDER.md](./docs/SIDER.md).
+and verified `/inbox` calls. Postgres and Temporal stay the source of truth: no snapshot or PII goes
+into Sider, nothing about money, stock, approvals or budgets depends on it, and while Sider is down,
+slow or failing, streams poll at the old interval and `/live-snapshot` and `/dashboard` run their
+pre-Sider handlers. One limit: if only the worker cannot reach Sider, the API cannot tell, and
+changes the worker makes show up as much as 5 s late (the safety interval) instead of at once.
+Details: [docs/SIDER.md](./docs/SIDER.md).
 
 ### Core Engineering Guarantees
 
@@ -207,12 +211,13 @@ export DATABASE_URL="postgres://sutr_app:sutr_app@127.0.0.1:5433/sutr?sslmode=di
 export LLM_ACTIVITIES_PER_SECOND="10"                   # Server-side rate cap on sutr-llm queue
 
 # Optional Sider v2.2 bus (docs/SIDER.md). Empty address = not used, behaviour unchanged.
+export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)"      # compose sider's token (it always checks it); never print it
 export SUTR_SIDER_ADDR="127.0.0.1:4000"                # api + worker; host:port of the Sider RESP listener
-export SUTR_SIDER_TOKEN="your-sider-token"             # required unless the address is loopback (never logged)
+export SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN"            # required unless the address is loopback, and always for the compose sider (never logged)
 export SUTR_SIDER_TLS="false"                          # dial Sider over TLS
 export SUTR_SIDER_TIMEOUT_MS="250"                     # per-command deadline; Sider trouble never fails a request
 export SUTR_RATE_LLM_PER_MIN="0"                       # api: per-tenant /ask, /manage, /agents/run, /agents/manager/goal per minute (0 = off; needs Sider; fails open)
-export SUTR_RATE_INBOX_PER_MIN="0"                     # api: per-tenant /inbox per minute (0 = off; needs Sider; fails open)
+export SUTR_RATE_INBOX_PER_MIN="0"                     # api: per-tenant verified (HMAC/Bearer) /inbox per minute (0 = off; needs Sider; fails open)
 ```
 
 ---
@@ -260,7 +265,9 @@ Want to stress-test this repo independently (or have Claude Code / another codin
 
 ```bash
 make up          # Start Postgres (:5433) and Temporal (:7233, UI :8233)
-                 # Optional Sider (:4000): SIDER_AUTH_TOKEN=... docker compose --profile sider up -d sider
+                 # Optional Sider (:4000): export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)"
+                 #   docker compose --profile sider up -d sider
+                 #   then run bin/api and bin/worker with SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN"
 make test        # Unit, Temporal time-skipping workflow, and Postgres concurrency tests
 make demo        # Full live end-to-end demo with chaos crash recovery
 make reset       # Wipe database and re-seed fresh demo factory

@@ -478,3 +478,72 @@ func TestLive_FailedWokenBuildRetriesAtPollInterval(t *testing.T) {
 	fx.data.mu.Unlock()
 	c.waitFrameContaining(t, marker(tenantA, 1), 3*time.Second) // poll is 1.2 s
 }
+
+// fleetWaitsForCtx makes the fleet builder block until its context ends and
+// signals when it started.
+func fleetWaitsForCtx(fx *liveFixture) chan struct{} {
+	started := make(chan struct{}, 16)
+	fx.srv.live.b.fleet = func(ctx context.Context, tenant string) (FleetStreamSnapshot, bool, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return FleetStreamSnapshot{}, false, ctx.Err()
+	}
+	return started
+}
+
+// Review round 6: Close during a fleet/session first build (whose builder
+// uses the feed context) must drop the connection, not answer 500.
+func TestLive_CloseDuringFirstFleetBuildAborts(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		src := newFakeSource(true)
+		fx := newLiveFixture(t, Options{}, src, testLiveConfig())
+		started := fleetWaitsForCtx(fx)
+		type res struct {
+			status int
+			err    error
+		}
+		done := make(chan res, 1)
+		go func() {
+			req, _ := http.NewRequest(http.MethodGet, fx.ts.URL+"/v1/tenants/"+tenantA+"/agent-stream", nil)
+			resp, err := fx.hc.Do(req)
+			if err != nil {
+				done <- res{err: err}
+				return
+			}
+			resp.Body.Close()
+			done <- res{status: resp.StatusCode}
+		}()
+		<-started
+		_ = fx.srv.Close()
+		select {
+		case r := <-done:
+			if r.err == nil {
+				t.Fatalf("run %d: got HTTP %d, want the connection dropped", i, r.status)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("run %d: request hung", i)
+		}
+	}
+}
+
+// Review round 6: a tenant whose first read fails for a reason other than
+// ErrNotFound (here the client gave up mid-build) must not keep its
+// subscription for the linger.
+func TestHub_AbandonedFirstReadStopsWithoutLinger(t *testing.T) {
+	src := newFakeSource(true)
+	fx := newLiveFixture(t, Options{}, src, testLiveConfig())
+	fx.srv.live.hub.linger = time.Hour
+	started := fleetWaitsForCtx(fx)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fx.ts.URL+"/v1/tenants/"+tenantA+"/agent-stream", nil)
+		if resp, err := fx.hc.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-started
+	cancel()
+	waitFor(t, 2*time.Second, "abandoned tenant dropped", func() bool {
+		return fx.srv.live.feedCount() == 0 && fx.srv.live.hub.size() == 0 && src.openSubs() == 0
+	})
+}

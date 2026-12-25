@@ -372,11 +372,12 @@ func (h *hub) buildOK(ts *tenantSignal) {
 	h.mu.Unlock()
 }
 
-// notFound handles a build or old-path read that returned ledger.ErrNotFound
-// for the tenant. A signal that never had a successful build is stopped
-// without linger once its refs reach 0, so requests for unknown tenants do
-// not hold subscriptions.
-func (h *hub) notFound(tenant string) {
+// readFailed handles a build or old-path read for the tenant that failed
+// (ledger.ErrNotFound, a cancelled request, any error). A signal that never
+// had a successful build is stopped without linger once its refs reach 0,
+// so requests for unknown tenants, or abandoned ones, do not hold
+// subscriptions.
+func (h *hub) readFailed(tenant string) {
 	key := changes.TenantKey(tenant)
 	h.mu.Lock()
 	defer h.mu.Unlock()

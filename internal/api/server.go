@@ -334,11 +334,12 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := s.Store.Dashboard(r.Context(), r.PathValue("tenant"))
 	if errors.Is(err, ledger.ErrNotFound) {
-		s.live.oldPathNotFound(r.PathValue("tenant"))
+		s.live.oldPathFailed(r.PathValue("tenant"))
 		writeErr(w, 404, "unknown tenant")
 		return
 	}
 	if err != nil {
+		s.live.oldPathFailed(r.PathValue("tenant"))
 		slog.Error("dashboard failed", "err", err)
 		writeErr(w, 500, "failed to load dashboard")
 		return

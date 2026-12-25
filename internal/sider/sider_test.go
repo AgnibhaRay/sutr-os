@@ -630,3 +630,41 @@ func TestStateLogHeldDownLineKeepsCount(t *testing.T) {
 		t.Fatalf("lines %v, want down, up, down", got)
 	}
 }
+
+// Review round 6: an outage that collapsed unlogged inside the quiet period
+// must not inflate the count of a later, smaller outage.
+func TestStateLogPeakForgottenAfterUnloggedBlip(t *testing.T) {
+	type line struct {
+		down bool
+		n    int
+	}
+	var mu sync.Mutex
+	var got []line
+	s := &stateLog{every: 50 * time.Millisecond, emit: func(down bool, n int, _ error) {
+		mu.Lock()
+		got = append(got, line{down, n})
+		mu.Unlock()
+	}}
+	err := errors.New("refused")
+	for i := 0; i < 5; i++ {
+		s.members(0, 1, nil) // 5 subs live
+	}
+	s.members(1, -1, err) // 1 down: logged
+	s.members(-1, 1, nil) // back up: held, then logged
+	time.Sleep(80 * time.Millisecond)
+	for i := 0; i < 5; i++ { // all 5 blip down and back inside the quiet period
+		s.members(1, -1, err)
+	}
+	for i := 0; i < 5; i++ {
+		s.members(-1, 1, nil)
+	}
+	time.Sleep(80 * time.Millisecond)
+	s.members(1, -1, err) // later: ONE goes down
+	time.Sleep(80 * time.Millisecond)
+	s.stop()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 3 || got[2] != (line{true, 1}) {
+		t.Fatalf("lines %v, want [{down 1} {up 0} {down 1}]", got)
+	}
+}

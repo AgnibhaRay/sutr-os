@@ -263,14 +263,12 @@ func (f *feed) run() {
 
 	res := f.doBuild(true)
 	if res.err != nil {
-		// An unknown tenant must not keep its subscription for the linger.
-		// For session feeds ErrNotFound may mean only an unknown session;
-		// notFound ignores signals that already had a successful build, so a
-		// watched tenant keeps its linger and at worst a brand-new tenant
-		// whose first request names a bad session loses it once.
-		if errors.Is(res.err, ledger.ErrNotFound) {
-			f.lv.hub.notFound(f.spec.key.tenant)
-		}
+		// A tenant whose first read failed (unknown tenant, unknown session,
+		// client gone, cancelled, Postgres error) must not keep its
+		// subscription for the linger. readFailed ignores signals that
+		// already had a successful build, so a watched tenant keeps its
+		// linger and at worst a brand-new tenant loses it once.
+		f.lv.hub.readFailed(f.spec.key.tenant)
 		// Unregister first so a new viewer starts a fresh feed instead of
 		// inheriting this error; viewers already waiting get it.
 		f.lv.mu.Lock()
@@ -483,9 +481,7 @@ func (lv *liveState) buildLiveShared(ctx context.Context, tenant string) (LiveOr
 		return built{snap: snap, complete: complete}, nil
 	})
 	if err != nil {
-		if errors.Is(err, ledger.ErrNotFound) {
-			lv.hub.notFound(tenant)
-		}
+		lv.hub.readFailed(tenant)
 		return LiveOrchestrationSnapshot{}, false, err
 	}
 	lv.hub.buildOK(sig)
@@ -534,6 +530,11 @@ func (s *Server) serveFeed(w http.ResponseWriter, r *http.Request, spec feedSpec
 		if errors.Is(err, ledger.ErrNotFound) {
 			writeErr(w, 404, notFoundMsg)
 			return true
+		}
+		if f.ctx.Err() != nil {
+			// The first build was cancelled by Close (shutdown): abort so
+			// EventSource reconnects instead of giving up on a 500.
+			abortStream()
 		}
 		writeErr(w, 500, failMsg)
 		return true

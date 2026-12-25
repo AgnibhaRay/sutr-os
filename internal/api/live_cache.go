@@ -148,11 +148,11 @@ func (s *Server) dashboardCached(w http.ResponseWriter, r *http.Request) bool {
 	})
 }
 
-// oldPathNotFound tells the hub that the old handler found no such tenant,
-// so a signal that never built is dropped without linger. Nil-safe (Sider
-// off: no-op).
-func (lv *liveState) oldPathNotFound(tenant string) {
+// oldPathFailed tells the hub that the old handler's read failed (unknown
+// tenant, cancelled request, error), so a signal that never built is dropped
+// without linger. Nil-safe (Sider off: no-op).
+func (lv *liveState) oldPathFailed(tenant string) {
 	if lv != nil {
-		lv.hub.notFound(tenant)
+		lv.hub.readFailed(tenant)
 	}
 }

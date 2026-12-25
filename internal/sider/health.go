@@ -149,7 +149,13 @@ func (s *stateLog) members(dDown, dLive int, err error) {
 }
 
 func (s *stateLog) flushLocked() {
-	if s.stopped || s.down == s.logged {
+	if s.stopped {
+		return
+	}
+	if s.down == s.logged {
+		if !s.down {
+			s.peak = s.count // a held outage collapsed unlogged: forget its peak
+		}
 		return
 	}
 	wait := s.every - time.Since(s.lastAt)

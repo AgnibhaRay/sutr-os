@@ -141,8 +141,9 @@ Then open:
 `/agent-sessions/{id}/stream`), `/live-snapshot` and `/dashboard` read Postgres. Without Sider each
 open stream polls on its own timer (1–1.5 s). With `SUTR_SIDER_ADDR` set, the ledger store publishes
 an id-only change hint (`sutr:changed:<tenant>`) after each commit; each API process keeps one
-shared feed per tenant (and per agent session) that rebuilds only when a hint arrives or a 5 s
-safety timer fires, and a short-lived (2 s) per-tenant read cache serves `/live-snapshot` and
+shared feed per tenant (and per agent session) that rebuilds when a hint arrives and at least every
+5 s while hints flow (session feeds also re-query Temporal every second; a failed or incomplete
+build is retried at the old poll interval), and a short-lived (2 s) per-tenant read cache serves `/live-snapshot` and
 `/dashboard`. Each API process invalidates that cache for its own writes before the write returns,
 so a read right after a write on the same process never sees the old state. When a limit is set (`SUTR_RATE_*_PER_MIN`, off by default), Sider
 also holds fixed-window per-tenant rate counters for `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`

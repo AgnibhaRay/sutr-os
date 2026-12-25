@@ -233,7 +233,7 @@ Rate counters are shared, so a tenant's limit applies across all processes.
 
 ```bash
 export DATABASE_URL=postgres://sutr:sutr@127.0.0.1:5433/sutr?sslmode=disable
-export SIDER_BIN=/path/to/sider     # a Sider 2.2 server binary; real-Sider tests skip without it
+export SIDER_BIN=/path/to/sider     # a Sider 2.2.x binary; else `sider` 2.2.x on PATH; tests skip if neither
 go test -race -count=1 ./internal/changes/... ./internal/sider/... ./internal/ledger/... ./internal/api/...
 ```
 

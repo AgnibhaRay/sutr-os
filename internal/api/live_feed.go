@@ -491,7 +491,8 @@ func (lv *liveState) buildLiveShared(ctx context.Context, tenant string) (LiveOr
 // ---- SSE serving ----
 
 // serveFeed is the shared-feed version of the three SSE handlers. It always
-// reports true (handled); after Close it answers 503 rather than falling back.
+// reports true (handled); after Close it drops the connection without a
+// response (abortStream) rather than falling back, so EventSource reconnects.
 func (s *Server) serveFeed(w http.ResponseWriter, r *http.Request, spec feedSpec, notFoundMsg, failMsg string) bool {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})

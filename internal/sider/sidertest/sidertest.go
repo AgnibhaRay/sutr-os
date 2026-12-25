@@ -1,7 +1,9 @@
 // Package sidertest starts a real Sider server for integration tests.
 //
-// It looks for the binary in $SIDER_BIN, then on $PATH as "sider". Tests skip
-// when neither exists. Build one with:
+// It uses $SIDER_BIN (a missing path fails the test, so a typo is not mistaken
+// for "no binary"), else "sider" on $PATH, and skips when neither exists. The
+// binary must report version 2.2.x; another version fails (SIDER_BIN) or
+// skips (PATH). Build one with:
 //
 //	cd "$(go env GOMODCACHE)/github.com/!agnibha!ray/sider/v2@v2.2.0" && \
 //	  CGO_ENABLED=0 go build -o /some/dir/sider .
@@ -15,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,27 +36,40 @@ type Server struct {
 	cmd     *exec.Cmd
 }
 
-// Bin returns the Sider binary path, or "" when none is available.
-func Bin() string {
+// Bin returns the Sider binary path ("" when none is available) and whether
+// it came from $SIDER_BIN.
+func Bin() (path string, explicit bool) {
 	if p := os.Getenv("SIDER_BIN"); p != "" {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
+		return p, true
 	}
 	if p, err := exec.LookPath("sider"); err == nil {
-		return p
+		return p, false
 	}
-	return ""
+	return "", false
 }
+
+// wantVersion is the Sider release these tests are written against.
+const wantVersion = "sider 2.2."
 
 // Start launches Sider on a free loopback port with a random token and a
 // temporary data directory. It skips the test when no binary is available and
 // stops the server at cleanup.
 func Start(t testing.TB) *Server {
 	t.Helper()
-	bin := Bin()
+	bin, explicit := Bin()
 	if bin == "" {
 		t.Skip("sider binary not found: set SIDER_BIN to a Sider 2.2.0 server binary")
+	}
+	if _, err := os.Stat(bin); err != nil {
+		t.Fatalf("sidertest: SIDER_BIN=%s: %v", bin, err)
+	}
+	out, err := exec.Command(bin, "--version").Output()
+	if v := strings.TrimSpace(string(out)); err != nil || !strings.HasPrefix(v, wantVersion) {
+		msg := fmt.Sprintf("sidertest: %s reports %q (err %v), want %sx", bin, v, err, wantVersion)
+		if explicit {
+			t.Fatal(msg)
+		}
+		t.Skip(msg)
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

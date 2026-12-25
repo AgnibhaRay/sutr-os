@@ -75,7 +75,7 @@ Leave the servers running while you execute Phase 2 so the user can watch your l
 
 Read **[VERIFICATION.md](./VERIFICATION.md)** in full and execute its **9-part verification & performance audit protocol**:
 
-1. **Static analysis, Go `-race` tests & Next.js build:** `go vet ./...`, `go test -race -v -count=1 ./internal/...` (against live Postgres; the real-Sider tests in `internal/sider` and `internal/api` skip unless `SIDER_BIN` points to a Sider 2.2 binary), and `cd web && npm run typecheck && npm run build`.
+1. **Static analysis, Go `-race` tests & Next.js build:** `go vet ./...`, `go test -race -v -count=1 ./internal/...` (against live Postgres; the real-Sider tests in `internal/sider` and `internal/api` use `SIDER_BIN` (a Sider 2.2.x server binary; a missing path or another version fails), else a `sider` 2.2.x on `PATH`, and skip if neither is found), and `cd web && npm run typecheck && npm run build`.
 2. **Database immutability & constraints:** Attempt illegal `UPDATE`/`DELETE`/`TRUNCATE` on append-only ledgers, duplicate `(tenant_id, lot_id, stage)` payments, and negative stock via `psql`.
 3. **Live mid-payout chaos crash & duplicate bill block:** Run with `SUTR_CHAOS_CRASH_AFTER_TRANSFER=true`, verify worker dies (`exit 137`) post-transfer/pre-`PAID`, replacement worker replays the exact UTR (`replayed=true`), and `COUNT(PAID) == COUNT(mockbank.transfers)`; then send a duplicate vendor bill and confirm zero double-pay + `DUPLICATE_BILL` leak finding.
 4. **Concurrent fabric oversell & Saga cancellation:** Fire 10–20 simultaneous orders against a known SKU balance; prove zero oversell (`FOR UPDATE` row lock) and prove `POST /orders/{id}/cancel` executes `ReleaseStock` cleanly (and refuses release post-`CONSUME`).

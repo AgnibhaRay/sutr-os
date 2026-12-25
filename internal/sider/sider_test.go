@@ -336,10 +336,10 @@ func TestStateLogRateLimitsAndCatchesUp(t *testing.T) {
 		mu.Unlock()
 	}}
 	got = nil
-	s2.add(1, errors.New("x"))
-	s2.add(1, errors.New("x"))
-	s2.add(-1, nil)
-	s2.add(-1, nil)
+	s2.members(1, 0, errors.New("x"))
+	s2.members(1, 0, errors.New("x"))
+	s2.members(-1, 1, nil)
+	s2.members(-1, 1, nil)
 	s2.stop()
 	if len(got) != 1 || !got[0] {
 		t.Fatalf("members: %v", got)
@@ -551,60 +551,47 @@ func TestSubscribeAfterCloseAndSubCloseIdempotent(t *testing.T) {
 	}
 }
 
-// Review round 2: closing a subscription while Sider is still down is not a
-// recovery: drop must not log "up", now or when the quiet period ends. The
-// "down" line stays standing through the next outage; the real recovery is
-// logged once.
-func TestStateLogDropIsNotRecovery(t *testing.T) {
-	var mu sync.Mutex
-	var got []bool
-	s := &stateLog{every: 50 * time.Millisecond, emit: func(down bool, _ int, _ error) {
-		mu.Lock()
-		got = append(got, down)
-		mu.Unlock()
-	}}
-	s.add(1, errors.New("refused")) // logged: down
-	s.drop()                        // subscription closed while still down
-	time.Sleep(150 * time.Millisecond)
-	mu.Lock()
-	if len(got) != 1 || !got[0] {
-		t.Fatalf("after drop: %v, want [down]", got)
+// Review rounds 2-4: the subscription state line must never report a
+// recovery that did not happen, and must never lose one that did. Each case
+// is a sequence of member changes (dDown, dLive) and the lines expected.
+func TestStateLogSubscriptionMembers(t *testing.T) {
+	type step struct{ dDown, dLive int }
+	cases := []struct {
+		name  string
+		steps []step
+		want  []bool
+	}{
+		{"closed while down is not a recovery", []step{{1, 0}, {-1, 0}}, []bool{true}},
+		{"new sub live after all closed while down", []step{{1, 0}, {-1, 0}, {0, 1}}, []bool{true, false}},
+		{"last down sub closed while another is live", []step{{1, 0}, {1, 0}, {-1, 1}, {-1, 0}}, []bool{true, false}},
+		{"recovery pending, other sub down then closed", []step{{1, -0}, {-1, 1}, {1, 0}, {-1, 0}}, []bool{true, false}},
+		{"live sub goes down, resyncs", []step{{0, 1}, {1, -1}, {-1, 1}}, []bool{true, false}},
+		{"live sub closed: nothing", []step{{0, 1}, {0, -1}}, nil},
+		{"still down through a second outage", []step{{1, 0}, {-1, 0}, {1, 0}, {-1, 1}}, []bool{true, false}},
 	}
-	mu.Unlock()
-	s.add(1, errors.New("refused")) // still down: the standing line covers it
-	time.Sleep(150 * time.Millisecond)
-	s.add(-1, nil) // real resync: recovery
-	time.Sleep(150 * time.Millisecond)
-	s.stop()
-	mu.Lock()
-	defer mu.Unlock()
-	if want := []bool{true, false}; fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("log sequence %v, want %v", got, want)
-	}
-}
-
-// Review round 3: after every down member was dropped during an outage, the
-// next subscription going live must still log the recovery once.
-func TestStateLogRecoveryAfterDrop(t *testing.T) {
-	var mu sync.Mutex
-	var got []bool
-	s := &stateLog{every: 50 * time.Millisecond, emit: func(down bool, _ int, _ error) {
-		mu.Lock()
-		got = append(got, down)
-		mu.Unlock()
-	}}
-	s.up() // nothing standing: no line
-	s.add(1, errors.New("refused"))
-	s.drop()
-	time.Sleep(100 * time.Millisecond)
-	s.up() // a new subscription went live
-	time.Sleep(100 * time.Millisecond)
-	s.up() // idempotent
-	time.Sleep(100 * time.Millisecond)
-	s.stop()
-	mu.Lock()
-	defer mu.Unlock()
-	if want := []bool{true, false}; fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("log sequence %v, want %v", got, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var got []bool
+			s := &stateLog{every: 20 * time.Millisecond, emit: func(down bool, _ int, _ error) {
+				mu.Lock()
+				got = append(got, down)
+				mu.Unlock()
+			}}
+			for _, st := range tc.steps {
+				var err error
+				if st.dDown > 0 {
+					err = errors.New("refused")
+				}
+				s.members(st.dDown, st.dLive, err)
+			}
+			time.Sleep(100 * time.Millisecond) // let rate-limited lines flush
+			s.stop()
+			mu.Lock()
+			defer mu.Unlock()
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Fatalf("lines %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

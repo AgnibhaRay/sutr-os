@@ -83,10 +83,15 @@ func (b *Bus) SubscribeTenant(ctx context.Context, tenant string) (*TenantSub, e
 }
 
 func (s *TenantSub) run() {
-	down := false
+	// state of this subscription as reported to b.subLog: 0 not yet known,
+	// subDown or subLive.
+	state := 0
 	defer func() {
-		if down {
-			s.b.subLog.drop() // closed while down: not a recovery
+		switch state { // closed: no longer a member; never a recovery by itself
+		case subDown:
+			s.b.subLog.members(-1, 0, nil)
+		case subLive:
+			s.b.subLog.members(0, -1, nil)
 		}
 		s.b.subsMu.Lock()
 		delete(s.b.subs, s)
@@ -96,19 +101,28 @@ func (s *TenantSub) run() {
 	}()
 	relay(s.ctx, s.tenant, s.sub.Messages(), s.events, func(isDown bool, err error) {
 		switch {
-		case isDown && !down:
-			down = true
-			s.b.subLog.add(1, redactErr(err, s.b.token))
-		case !isDown && down:
-			down = false
-			s.b.subLog.add(-1, nil)
-		case !isDown:
-			// Live without having been down itself: still report a
-			// recovery left standing by subscriptions dropped while down.
-			s.b.subLog.up()
+		case isDown && state != subDown:
+			dLive := 0
+			if state == subLive {
+				dLive = -1
+			}
+			state = subDown
+			s.b.subLog.members(1, dLive, redactErr(err, s.b.token))
+		case !isDown && state != subLive:
+			dDown := 0
+			if state == subDown {
+				dDown = -1
+			}
+			state = subLive
+			s.b.subLog.members(dDown, 1, nil)
 		}
 	})
 }
+
+const (
+	subDown = 1
+	subLive = 2
+)
 
 // relay translates client messages into Events until in is closed or ctx is
 // done. It always keeps reading in, so a slow consumer can never stall the

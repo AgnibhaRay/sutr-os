@@ -121,7 +121,7 @@ Key environment variables (all optional; defaults match `docker-compose.yml`):
 - `SUTR_SIDER_ADDR` (optional, api + worker: Sider `host:port`; empty = Sider not used and behaviour unchanged), `SUTR_SIDER_TOKEN` (required unless the address is loopback; startup logs one error and runs without Sider otherwise; always required against the compose `sider`, even through `127.0.0.1:4000`, or every command fails auth and the stack runs on polling; never logged), `SUTR_SIDER_TLS` (default `false`), `SUTR_SIDER_TIMEOUT_MS` (per-command deadline, default `250`)
 - `SUTR_RATE_LLM_PER_MIN` (api: per-tenant requests/min on `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`), `SUTR_RATE_INBOX_PER_MIN` (api: per-tenant `/inbox` per minute, counting only verified HMAC or Bearer callers); default `0` = off, need Sider, fail open when it is unreachable; refusals are `429` with `Retry-After`
 - `SIDER_AUTH_TOKEN` (compose only: the `sider` service refuses to start without it; also passed to api/worker as `SUTR_SIDER_TOKEN`)
-- `SIDER_BIN` (tests only: path to a Sider 2.2 server binary; the real-Sider tests skip when it is missing)
+- `SIDER_BIN` (tests only: path to a Sider 2.2.x server binary. The real-Sider tests use `SIDER_BIN` (a Sider 2.2.x server binary; a missing path or another version fails), else a `sider` 2.2.x on `PATH`, and skip if neither is found)
 
 ---
 
@@ -137,7 +137,7 @@ go test -race -v -count=1 ./internal/...
 ```
 Verify:
 - Zero compiler warnings, zero vet issues, **zero data races** across every tested Go package (`activities`, `agent`, `api`, `changes`, `codec`, `config`, `domain`, `harness`, `ledger`, `llm`, `manager`, `policy`, `sider`, `workflow`).
-- **Sider tests:** unit tests (nil bus, token rule, non-blocking publish, fail-open limits, fake change sources in `internal/api`) always run. The integration tests start a real Sider 2.2 binary on a free loopback port with a temp data dir and a random token, and **skip** unless `SIDER_BIN` points to one:
+- **Sider tests:** unit tests (nil bus, token rule, non-blocking publish, fail-open limits, fake change sources in `internal/api`) always run. The integration tests start a real Sider 2.2 binary on a free loopback port with a temp data dir and a random token, and use `SIDER_BIN` (a Sider 2.2.x server binary; a missing path or another version fails), else a `sider` 2.2.x on `PATH`, and skip if neither is found (they **skip** only then):
   ```bash
   # build a binary from the tagged source (or use one you already have)
   git clone --depth 1 --branch v2.2.0 https://github.com/AgnibhaRay/sider.git /tmp/sider-src

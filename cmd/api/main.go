@@ -114,8 +114,9 @@ func main() {
 	// apiServer.Close ends the shared SSE feeds and hub subscriptions.
 	// http.Server.Shutdown does not cancel request contexts, so the server
 	// registers it as a shutdown hook: open streams return as soon as
-	// Shutdown starts, instead of holding it until its deadline. Streams
-	// opened after that get 503. The deferred call is an idempotent no-op on
+	// Shutdown starts, instead of holding it until its deadline. Stream
+	// requests that arrive after that have their connection dropped without
+	// a response (http.ErrAbortHandler), so EventSource reconnects. The deferred call is an idempotent no-op on
 	// that path and runs before bus.Close; the listener-error exit below
 	// closes explicitly because os.Exit skips defers.
 	defer apiServer.Close()

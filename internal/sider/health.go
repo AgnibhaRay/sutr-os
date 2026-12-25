@@ -96,7 +96,8 @@ type stateLog struct {
 	mu      sync.Mutex
 	every   time.Duration
 	emit    func(down bool, n int, err error)
-	count   int   // add: number of members down (state = count > 0)
+	count   int   // members: number of members down (state = count > 0)
+	live    int   // members: number of members live
 	down    bool  // current state
 	err     error // latest error while down
 	logged  bool  // last state logged (initially up)
@@ -119,47 +120,29 @@ func (s *stateLog) set(down bool, err error) {
 	s.flushLocked()
 }
 
-// add changes the number of members that are down; the state is down while
-// any member is.
-func (s *stateLog) add(delta int, err error) {
+// members updates the counts of members (subscriptions) that are down and
+// that are live, then derives the state: down while any member is down, up
+// only once no member is down AND at least one is live. With no member left
+// at all (every subscription closed, e.g. during an outage) nothing changes:
+// a "down" line already logged stays standing until a member is live again,
+// so closing a subscription is never reported as a recovery and a recovery
+// is never lost.
+func (s *stateLog) members(dDown, dLive int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.count = max(0, s.count+delta)
-	s.down = s.count > 0
-	if delta > 0 && err != nil {
+	s.count = max(0, s.count+dDown)
+	s.live = max(0, s.live+dLive)
+	if dDown > 0 && err != nil {
 		s.err = err
 	}
-	s.flushLocked()
-}
-
-// drop removes a member that is down without counting it as a recovery: a
-// subscription closed during an outage must not log "live again". When the
-// last down member goes, the state becomes up but nothing is logged and any
-// pending line is cancelled; a "down" line already logged stays standing
-// until up (a later subscription going live) or add reports the recovery.
-func (s *stateLog) drop() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.count = max(0, s.count-1)
-	if s.count > 0 {
+	switch {
+	case s.count > 0:
+		s.down = true
+	case s.live > 0:
+		s.down, s.err = false, nil
+	default:
 		return
 	}
-	s.down, s.err = false, nil
-	if s.timer != nil {
-		s.timer.Stop()
-		s.timer = nil
-	}
-}
-
-// up reports that a member is live. With no member down it logs a standing
-// "down" line's recovery (rate limited as usual); otherwise it does nothing.
-func (s *stateLog) up() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.count > 0 || (!s.down && !s.logged) {
-		return
-	}
-	s.down = false
 	s.flushLocked()
 }
 

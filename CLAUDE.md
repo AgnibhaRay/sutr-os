@@ -34,7 +34,14 @@ make reset && make build
 ./bin/api &
 (cd web && npm install && npm run build && npm run start) &
 ```
-To use Sider with local binaries, start it (`SIDER_AUTH_TOKEN=... docker compose --profile sider up -d sider`, or a local `sider` binary on `127.0.0.1:4000`) and run `./bin/worker` and `./bin/api` with `SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN"`. Optional rate limits (API only, need Sider, fail open): `SUTR_RATE_LLM_PER_MIN`, `SUTR_RATE_INBOX_PER_MIN` (0 = off).
+To use Sider with local binaries, export the token first, then start Sider and point both binaries at it:
+```bash
+export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)"   # never print it
+docker compose --profile sider up -d sider          # or a local sider binary on 127.0.0.1:4000
+SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" ./bin/worker &
+SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" ./bin/api &
+```
+The compose `sider` always checks the token, even through `127.0.0.1:4000`, so `SUTR_SIDER_TOKEN` must be set (an empty one makes every Sider command fail auth and the stack silently polls); only a local sider started without a token can be used without one. Optional rate limits (API only, need Sider, fail open): `SUTR_RATE_LLM_PER_MIN`, `SUTR_RATE_INBOX_PER_MIN` (0 = off; the inbox limit counts only verified HMAC or Bearer callers).
 
 > **Live LLM vs. Offline Mode:**
 > - Everything boots and passes all deterministic + offline-agent checks **with zero API keys**.
@@ -48,7 +55,7 @@ until curl -sf -o /dev/null http://127.0.0.1:3000/; do sleep 1; done
 # Only with the sider profile: wait for the container healthcheck (its HTTP port stays inside the container)
 # until [ "$(docker inspect -f '{{.State.Health.Status}}' "$(docker compose ps -q sider)")" = healthy ]; do sleep 1; done
 ```
-`/healthz` never depends on Sider. With Sider configured but down, the API still serves every view (by polling) and logs one warning per state change.
+`/healthz` never depends on Sider. With Sider configured but down, the API still serves every view (by polling, with `/dashboard` and `/live-snapshot` on their pre-Sider handlers) and logs one warning per state change and kind (commands, subscriptions), not one per request. If only the worker cannot reach Sider, the API cannot detect it and worker-made changes appear up to 5 s late (the safety interval).
 
 Then **open the primary UIs in the user's browser** (on macOS: `open http://127.0.0.1:3000 http://127.0.0.1:8080/agents`; on Linux: `xdg-open` if available) and immediately share all live URLs with the user:
 

@@ -54,9 +54,10 @@ services:
       SUTR_AUTH_TOKENS: ${SUTR_AUTH_TOKENS:-}
       SUTR_REQUIRE_AUTH: ${SUTR_REQUIRE_AUTH:-false}
       SUTR_WEBHOOK_SECRET: ${SUTR_WEBHOOK_SECRET:-}
-      # Optional Sider (profile "sider", see docs/SIDER.md): set
+      # Optional Sider (profile "sider", see docs/SIDER.md): export
       # SUTR_SIDER_ADDR=sider:4000 and SIDER_AUTH_TOKEN. Empty address = no
-      # Sider and unchanged behaviour. Rate limits need Sider; 0/empty = off.
+      # Sider and unchanged behaviour. Rate limits need Sider; 0/empty = off;
+      # the /inbox limit counts only verified (HMAC or Bearer) callers.
       SUTR_SIDER_ADDR: ${SUTR_SIDER_ADDR:-}
       SUTR_SIDER_TOKEN: ${SIDER_AUTH_TOKEN:-}
       SUTR_RATE_LLM_PER_MIN: ${SUTR_RATE_LLM_PER_MIN:-}
@@ -124,8 +125,12 @@ services:
     restart: on-failure
 
   # Optional Sider v2.2: change hints + rate counters (docs/SIDER.md). Opt-in:
-  #   export SIDER_AUTH_TOKEN=$(openssl rand -hex 32) SUTR_SIDER_ADDR=sider:4000
+  #   export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)" SUTR_SIDER_ADDR=sider:4000
   #   docker compose --profile full --profile sider up --build -d
+  # It always checks the token. Host binaries using it through 127.0.0.1:4000
+  # still need SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" (the loopback exemption is
+  # for a local sider started without a token); without it every command
+  # fails auth and the stack runs on polling.
   # api and worker have no depends_on on it: they start, and keep working on
   # Postgres polling, whether or not Sider is up.
   # --sync never: Sider only holds change hints and 1-minute rate counters.

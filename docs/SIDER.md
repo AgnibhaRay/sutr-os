@@ -27,8 +27,15 @@ None of these read from or depend on Sider, and none ever will without a new des
 
 Snapshots never leave the process: customer and karigar names, phone numbers, message bodies,
 orders, amounts, dashboards and agent turns. A change hint carries the tenant id (in the channel
-name) and at most 32 agent workflow ids; above 32 ids it becomes "all sessions". The payload is
-`{"s":["<workflow id>",...]}` or `{"a":true}`. Rate-limit keys hold only an integer count.
+name) and at most 32 agent workflow ids; above 32 ids it becomes "all sessions". The payload has
+one of three forms:
+
+- `{}`: something of the tenant changed, no agent session in particular (stock, lots, orders,
+  payments and most other writes);
+- `{"s":["<workflow id>",...]}`: these agent sessions changed (up to 32 ids);
+- `{"a":true}`: all of the tenant's agent sessions may have changed.
+
+Rate-limit keys hold only an integer count.
 
 Built snapshots are shared between viewers and briefly cached **in process memory only**.
 
@@ -41,7 +48,7 @@ Built snapshots are shared between viewers and briefly cached **in process memor
 | Client | `internal/sider` | fail-soft `*sider.Bus`: async publish queue, per-tenant subscriptions, `Allow`, breaker, logging |
 | Publishers | `internal/ledger` | every mutating `Store` method calls `s.changed(...)` once, after the commit, never inside the transaction, and publishes nothing on error |
 | Consumers | `internal/api` | per-tenant hub, shared feeds for `/live-stream`, `/agent-stream`, `/agent-sessions/{id}/stream`, read cache for `/live-snapshot` and `/dashboard`, rate-limit middleware |
-| Processes | `cmd/api`, `cmd/worker` | build the bus when the address is set, set `store.Changes`, close it on shutdown |
+| Processes | `cmd/api`, `cmd/worker` | build the bus when the address is set, set `store.Changes`, close it on shutdown. The API wraps the bus so its own commits also invalidate in process (see "Read your own writes") |
 
 Both the API and the worker publish, because both write to Postgres (the worker through activities).
 Only the API subscribes.
@@ -54,8 +61,10 @@ Only the API subscribes.
 - A feed rebuilds when a hint for its tenant arrives (session feeds only when the hint touches their
   workflow id), with a 50 ms debounce and at most one build per 250 ms. Wakes that arrive during a
   build are merged into one more build. A frame is only sent when its hash changed.
-- While the subscription is live, a 15 s safety timer rebuilds anyway, so a missed hint means at
-  most a slower update, never wrong data.
+- A tenant counts as **live** only while its subscription is live **and** this process's own bus
+  is healthy (`Bus.Healthy()`: false while the breaker is open and for 5 s after any failed Sider
+  command). While live, a 5 s safety timer rebuilds anyway, so a missed hint means at most a
+  5 s slower update, never wrong data. When not live, feeds poll at the old interval.
 - The session stream also re-queries Temporal every second regardless of hints, because workflow
   state can change without a Postgres commit.
 - A slow client never blocks a feed: each viewer holds only the latest frame.
@@ -66,15 +75,21 @@ Only the API subscribes.
 |---|---|
 | `SUTR_SIDER_ADDR` empty | No bus. Old handlers and polling cadence, no rate limits. |
 | Address not loopback and no token | `sider.New` returns `ErrInsecure`. The process logs one error (without any token) and runs without Sider. |
-| Sider not running at startup | Startup does not wait or fail. A background ping logs one warning. Views poll until the subscription becomes live. |
-| Sider down, slow or killed while running | Every command has a deadline (`SUTR_SIDER_TIMEOUT_MS`). After an error a breaker skips commands for 500 ms, doubling up to 5 s. Publishes are dropped (counted), rate limits allow every request, and subscriptions report "down", so feeds poll Postgres at the old interval (live 1.2 s, session 1 s, fleet 1.5 s). No request fails because of Sider. |
-| Sider back | Subscriptions report "resync": each feed rebuilds at once and the cache generation moves on, so nothing missed while down is served stale. |
+| Sider not running at startup | Startup does not wait or fail. A background ping makes the bus log one warning (`sider unreachable`); the API logs one more, for the other kind (`sider subscriptions down`), when the first viewer subscribes. Views poll until the tenant is live. |
+| Sider down, slow or killed while running | Every command has a deadline (`SUTR_SIDER_TIMEOUT_MS`). After an error a breaker skips commands for 500 ms, doubling up to 5 s, and `Bus.Healthy()` stays false for 5 s after the last error. Publishes are dropped (counted), rate limits allow every request, and the tenant is not live, so feeds poll Postgres at the old interval (live 1.2 s, session 1 s, fleet 1.5 s) and `/dashboard` and `/live-snapshot` run their pre-Sider handlers, without the cache. No request fails because of Sider. |
+| Hints lost while the subscription stays up (slow or partly misconfigured Sider) | If this process's own commands fail, it is unhealthy and polls, as above. Otherwise the 5 s safety timer bounds the delay. |
+| Only the worker cannot reach Sider | **The API cannot detect this**: its subscription and commands are fine, but the worker's hints never arrive. Changes made by the worker (activity commits such as agent turns, lot updates and payments) show up in live views only on the 5 s safety timer, and in `/dashboard` and `/live-snapshot` once the 2 s cache entry expires. The API's own writes still show at once. The worker's log says `sider unreachable`. |
+| Sider back | Subscriptions report "resync": the generation moves on first, then the tenant is live again, each feed rebuilds at once, and nothing cached while down is served. |
 | Wrong token | Same as down: commands fail, the process keeps working on Postgres. |
 | Publish queue full (1024) | The hint is dropped and counted; the safety timer covers it. |
+| More than 1024 tenants watched in one API process | Tenants past the cap get a signal that is never live: their views poll Postgres and skip the cache, as without Sider. |
+| Unknown tenant id | The first build answers 404 as before; its subscription is released at once, not kept for the 60 s linger. |
+| Shutdown | When HTTP shutdown starts, the API ends its shared feeds and subscriptions, so open SSE streams return instead of holding shutdown until its 10 s deadline. `Bus.Close` then flushes queued hints in pipelined batches (one round trip per batch) for at most about 500 ms. |
 
-Logging follows state, not traffic: one warning when Sider becomes unreachable, one info line when
-it recovers, repeats at most once per 30 s per kind, never one line per request. Tokens are never
-logged.
+Logging follows state, not traffic: one warning per kind (commands; in the API also
+subscriptions) when Sider becomes unreachable, one info line when it recovers, repeats at most
+once per 30 s per kind, never one line per request. At startup each process logs one info line
+saying Sider is enabled. Tokens are never logged.
 
 ## Keys and channels
 
@@ -92,8 +107,10 @@ the index of the current one-minute window (Unix milliseconds divided by the win
 
 Rate limits:
 
-- run after `s.auth` (and, for `/inbox`, after the HMAC or Bearer check), so an unauthenticated
-  caller cannot use up a tenant's quota;
+- run after `s.auth`, so an unauthenticated caller cannot use up a tenant's quota;
+- for `/inbox`, apply only to verified callers (a valid `X-Hub-Signature-256` HMAC or Bearer
+  token). When `/inbox` accepts unverified requests (no `SUTR_WEBHOOK_SECRET`, and auth off or
+  `SUTR_ALLOW_UNSIGNED_WEBHOOKS=true`), those requests are neither counted nor limited;
 - answer `429` with `Retry-After` (whole seconds, rounded up) and the body `rate limit exceeded`;
 - fail open: if Sider is unreachable, slow or erroring, the request is allowed;
 - are per tenant, shared by every API process. They are not per user: the API has no stable
@@ -119,15 +136,28 @@ in the cache after the invalidation.
 
 sutr-os avoids it with a per-tenant generation counter:
 
-1. The hub increments the tenant's `gen` on every change hint, and on every down and resync event.
+1. The tenant's `gen` moves on with every change hint, every down and resync event, and every commit
+   made by this API process (see below). All
+   values come from one hub-wide counter, so a tenant's `gen` only grows, even when its
+   subscription is closed after the linger and opened again later.
 2. A reader reads `gen` **before** its Postgres queries and stores the result under that `gen`.
-3. A cached entry is served only if its `gen` equals the current `gen`, the subscription is live,
-   and it is younger than 2 s.
+3. A cached entry is served only if its `gen` equals the current `gen`, the tenant is live
+   (subscription live and bus healthy), and it is younger than 2 s.
 
 If a write commits during the build, its hint bumps `gen`, so the entry stored afterwards is never
 served. Hints are published only after the commit, so a build triggered by a hint always sees that
 commit. Builds where a secondary query failed (`complete=false`) are still sent to SSE clients, as
 before, but never cached.
+
+### Read your own writes
+
+A hint takes a round trip through Sider. So that a `GET /dashboard` right after a `POST` on the same
+API process never returns the state from before the write, the API sets `store.Changes` to a sink
+that first invalidates in process, synchronously (it moves the tenant's `gen` on, so the cached
+entry is no longer served), and only then hands the change to the bus. This happens before the write
+handler returns. Writes made elsewhere (the worker, or another API process) reach this process
+through the hint, so they show up after the hint's round trip, or at the latest when the 2 s cache
+entry expires (5 s safety timer for feeds) if the hint is lost.
 
 ## Why `--sync never`
 
@@ -142,8 +172,13 @@ because written data is already in the operating system's page cache.
 - `sider.New` refuses a non-loopback address without a token (`ErrInsecure`). Loopback addresses
   (`localhost`, `127.0.0.0/8`, `::1`) may run without one, for local development.
 - The compose service listens on every interface inside the container, so its entrypoint refuses
-  to start without `SIDER_AUTH_TOKEN`. The token is passed as an environment variable, not as a flag
-  (flags show up in process listings). api and worker receive the same value as `SUTR_SIDER_TOKEN`.
+  to start without `SIDER_AUTH_TOKEN` and it **always** checks the token. The token is passed as an
+  environment variable, not as a flag (flags show up in process listings). api and worker receive
+  the same value as `SUTR_SIDER_TOKEN`.
+- Host binaries that reach the compose sider through `127.0.0.1:4000` still need
+  `SUTR_SIDER_TOKEN`. The loopback exemption only lets the client start without a token; it is
+  meant for a local sider started without one. Against the compose sider an empty token makes
+  every command fail auth, and the stack silently runs on polling with rate limits open.
 - Only the RESP port is published, on the host's loopback (`127.0.0.1:4000`). The HTTP port (4001)
   stays inside the container for the `/ready` healthcheck.
 - Traffic is plain TCP unless `SUTR_SIDER_TLS=true` (system roots, server name = host). Across
@@ -154,6 +189,11 @@ because written data is already in the operating system's page cache.
 export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)"    # never print it
 export SUTR_SIDER_ADDR=sider:4000
 docker compose --profile full --profile sider up --build -d
+
+# Or host binaries against the compose sider (same exported token):
+docker compose --profile sider up -d sider
+SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" ./bin/worker &
+SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" ./bin/api &
 ```
 
 There is no published Sider image, so compose builds `sutr-sider:2.2.0` from the `v2.2.0` tag of the
@@ -161,10 +201,11 @@ Sider repository.
 
 ## Several API processes
 
-Each API process subscribes to the tenants its clients are watching and builds each view **once
-per change per process**, however many clients it serves. With two processes, a change causes two
-builds. Built snapshots are intentionally **not** shared between processes through Sider: they
-contain names, phone numbers and message bodies, which must not leave Postgres and process memory.
+Each API process subscribes to the tenants its clients are watching (up to 1024 at once) and builds
+each view **once per change per process**, however many clients it serves. With two processes, a
+change causes two builds. Built snapshots are intentionally **not** shared between processes through
+Sider: they contain names, phone numbers and message bodies, which must not leave Postgres and
+process memory.
 
 Rate counters are shared, so a tenant's limit applies across all processes.
 
@@ -177,7 +218,7 @@ Rate counters are shared, so a tenant's limit applies across all processes.
 - **Publishing from workflow code.** It would break determinism. Activities and the store cover
   every commit.
 - **Durable or replayed delivery.** Hints are at most once. A missed hint costs at most one safety
-  interval (15 s), and a resync rebuilds everything at once.
+  interval (5 s), and a resync rebuilds everything at once.
 - **Per-user or per-sender rate limits, sliding windows, token buckets.** There is no stable
   principal id, and a fixed window is simple, cheap and easy to reason about.
 - **Sider in `/healthz`.** Health stays independent of optional dependencies.

@@ -24,7 +24,7 @@ To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
   - **Postgres local dev default role:** `004_ddq_hardening.sql` creates `sutr_app` (`NOSUPERUSER NOBYPASSRLS`) with `FORCE ROW LEVEL SECURITY` (tested live in `TestDDQ6_NonSuperuserAppRoleEnforcesStrictRLSIsolation`), while local `docker-compose.yml` defaults to `sutr` so migrations & seed scripts run cleanly; set `DATABASE_URL=postgres://sutr_app:sutr_app@...` to enforce strict tenant RLS on every connection.
   - **Offline LLM mode:** When `SUTR_LLM_API_KEY` is unset, extraction uses deterministic Hinglish rules (`internal/llm/extractor.go`) and agents use memory-backed heuristics (`internal/agent/factory_agents.go`). Set `SUTR_LLM_API_KEY` (+ optional `SUTR_LLM_BASE_URL`, `SUTR_LLM_MODEL`) to test with a real hosted LLM.
   - **Time compression:** Seeded demo tenant sets `policy.day_seconds = 6` (1 factory day = 6 seconds) so weeks of timers can be observed in minutes.
-- **Optional, off by default:** the **Sider v2.2 bus** (`SUTR_SIDER_ADDR`, compose profile `sider`). It carries only id-only change hints (so live views rebuild on commit instead of polling) and per-tenant rate-limit counters. Postgres and Temporal stay the source of truth; no snapshot, name, phone or message body goes into Sider; with Sider unset, down or slow every path falls back to the pre-Sider Postgres polling. See [docs/SIDER.md](./docs/SIDER.md).
+- **Optional, off by default:** the **Sider v2.2 bus** (`SUTR_SIDER_ADDR`, compose profile `sider`). It carries only id-only change hints (so live views rebuild on commit instead of polling) and per-tenant rate-limit counters. Postgres and Temporal stay the source of truth; no snapshot, name, phone or message body goes into Sider; with Sider unset, down or slow every path falls back to the pre-Sider Postgres polling (one limit: if only the worker cannot reach Sider, the API cannot tell, and worker-made changes show up to 5 s late). See [docs/SIDER.md](./docs/SIDER.md).
 
 ---
 
@@ -87,7 +87,8 @@ To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
   export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)"     # never print it
   # Docker: api/worker reach it as sider:4000
   SUTR_SIDER_ADDR=sider:4000 docker compose --profile full --profile sider up --build -d
-  # Host binaries: start only the sider container, then point bin/api and bin/worker at it
+  # Host binaries: start only the sider container, then point bin/api and bin/worker at it.
+  # The compose sider always checks the token, even through 127.0.0.1:4000: keep SUTR_SIDER_TOKEN set.
   docker compose --profile sider up -d sider
   SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" ./bin/worker &
   SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" ./bin/api &
@@ -117,8 +118,8 @@ Key environment variables (all optional; defaults match `docker-compose.yml`):
 - `SUTR_DEMO_SCHEDULES` (45-90s demo-tenant loops; default on only in offline mode)
 - `DATABASE_APP_URL` (optional: `sutr_app` URL for the RLS test; derived from `DATABASE_URL` when unset)
 - `WORKER_MAX_CONCURRENT_ACTIVITIES`, `WORKER_MAX_CONCURRENT_WORKFLOWS`
-- `SUTR_SIDER_ADDR` (optional, api + worker: Sider `host:port`; empty = Sider not used and behaviour unchanged), `SUTR_SIDER_TOKEN` (required unless the address is loopback; startup logs one error and runs without Sider otherwise; never logged), `SUTR_SIDER_TLS` (default `false`), `SUTR_SIDER_TIMEOUT_MS` (per-command deadline, default `250`)
-- `SUTR_RATE_LLM_PER_MIN` (api: per-tenant requests/min on `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`), `SUTR_RATE_INBOX_PER_MIN` (api: per-tenant `/inbox` per minute); default `0` = off, need Sider, fail open when it is unreachable; refusals are `429` with `Retry-After`
+- `SUTR_SIDER_ADDR` (optional, api + worker: Sider `host:port`; empty = Sider not used and behaviour unchanged), `SUTR_SIDER_TOKEN` (required unless the address is loopback; startup logs one error and runs without Sider otherwise; always required against the compose `sider`, even through `127.0.0.1:4000`, or every command fails auth and the stack runs on polling; never logged), `SUTR_SIDER_TLS` (default `false`), `SUTR_SIDER_TIMEOUT_MS` (per-command deadline, default `250`)
+- `SUTR_RATE_LLM_PER_MIN` (api: per-tenant requests/min on `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`), `SUTR_RATE_INBOX_PER_MIN` (api: per-tenant `/inbox` per minute, counting only verified HMAC or Bearer callers); default `0` = off, need Sider, fail open when it is unreachable; refusals are `429` with `Retry-After`
 - `SIDER_AUTH_TOKEN` (compose only: the `sider` service refuses to start without it; also passed to api/worker as `SUTR_SIDER_TOKEN`)
 - `SIDER_BIN` (tests only: path to a Sider 2.2 server binary; the real-Sider tests skip when it is missing)
 
@@ -211,10 +212,12 @@ Run load tests against the running stack and report concrete numbers:
 4. **Horizontal worker scaling:** Start **2–3 concurrent `./bin/worker` processes** on `sutr-fleet`, kill one mid-load, and verify remaining workers seamlessly absorb all tasks with zero duplicate payouts or dropped signals.
 5. **Live-view load with and without Sider:** run the same experiment twice, once with `SUTR_SIDER_ADDR` empty and once pointing at Sider, with 1 and with 2 API processes (`HTTP_ADDR=127.0.0.1:8080` and `127.0.0.1:8081`, same `DATABASE_URL`) plus one worker:
    - Keep the pipeline LLM-free: unset `ANTHROPIC_API_KEY`, `CLAUDE_API_KEY`, `SUTR_LLM_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` and `GROQ_API_KEY` for api and worker (or `--env-file /dev/null` for compose). Close console tabs and stop `cmd/sim` (they poll `/dashboard`), or account for them.
+   - **Turn off the demo loops.** Without an LLM key the worker defaults to `SUTR_DEMO_SCHEDULES=true` and registers the demo tenant's supervisor schedules every 45-90 s; each run commits and publishes hints, so the idle window is not idle. Start the worker with `SUTR_DEMO_SCHEDULES=false` (or `SUTR_BOOTSTRAP_SCHEDULES=false`); compose passes both through, e.g. `SUTR_DEMO_SCHEDULES=false docker compose --env-file /dev/null --profile full --profile sider up -d`. Schedules that already exist are not updated, so also pause or delete the existing `sutr-<kind>-<tenant>` schedules in Temporal (UI `:8233` or `temporal schedule delete`), reset the stack (`docker compose down -v`), or measure on a tenant other than the demo one.
    - Open N SSE clients (e.g. 1, 20, 100) on one tenant's `/live-stream`, spread across the API processes.
-   - **Idle window:** take `pg_stat_database` deltas (`xact_commit + xact_rollback`, `tup_returned`) for the sutr database over e.g. 60 s. Without Sider this grows with N (every stream polls); with Sider it should be roughly one build per API process per safety interval, independent of N.
+   - **Idle window:** take `pg_stat_database` deltas (`xact_commit + xact_rollback`, `tup_returned`) for the sutr database over e.g. 60 s. Without Sider this grows with N (every stream polls); with Sider it should be roughly one build per API process per safety interval (5 s), independent of N.
    - **Change window:** `POST /v1/tenants/{tenant}/stock/{sku}/restock` every few seconds and measure, per client, the time from the restock response to the first `orchestration` event carrying the new `available_meters` (p50/p95/max).
-   - Then kill Sider mid-run and confirm streams keep updating (polling, at the old interval) and that one warning per state change is logged, not one per request; restart it and confirm push resumes.
+   - Then kill Sider mid-run and confirm streams keep updating (polling, at the old interval; `/dashboard` and `/live-snapshot` on their pre-Sider handlers) and that one warning per state change and kind is logged (commands; in the API also subscriptions), not one per request; restart it and confirm push resumes.
+   - Known limit: if only the worker cannot reach Sider (e.g. a wrong worker token), the API cannot detect it. Worker-made changes then show up only on the 5 s safety interval, while the API's own writes still show at once. Check the worker log for `sider unreachable`.
    - Watch the connection count: each process opens up to `max(16, GOMAXPROCS*4)` Postgres connections, so 2 APIs + 1 worker can approach Postgres's default `max_connections = 100`.
    - Record results in [docs/SIDER.md](./docs/SIDER.md) ("Measured results").
 

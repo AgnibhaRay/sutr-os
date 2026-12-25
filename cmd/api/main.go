@@ -26,6 +26,7 @@ import (
 	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 	"github.com/AryaMajumder38/sutr-os/internal/llm"
 	"github.com/AryaMajumder38/sutr-os/internal/manager"
+	"github.com/AryaMajumder38/sutr-os/internal/sider"
 )
 
 func main() {
@@ -38,6 +39,15 @@ func main() {
 		log.Fatal(err)
 	}
 	defer store.Close()
+
+	// Optional Sider link (change hints + rate counters). nil when
+	// SUTR_SIDER_ADDR is unset or misconfigured: every handler then runs its
+	// pre-Sider Postgres path unchanged. Closed after the HTTP server drains.
+	bus := openSider(cfg, "api")
+	if bus != nil {
+		store.Changes = bus
+		defer bus.Close()
+	}
 
 	dc, err := codec.DataConverter(cfg.EncryptionKey)
 	if err != nil {
@@ -133,6 +143,38 @@ func main() {
 			slog.Error("graceful shutdown failed", "err", err)
 		}
 	}
+}
+
+// openSider builds the optional Sider bus. It never connects synchronously
+// and never stops startup: on a config error (e.g. a non-loopback address
+// without a token) it logs one line, without the token, and returns nil.
+func openSider(cfg config.Config, process string) *sider.Bus {
+	if !cfg.SiderEnabled() {
+		return nil
+	}
+	bus, err := sider.New(sider.Options{
+		Addr:    cfg.SiderAddr,
+		Token:   cfg.SiderToken,
+		TLS:     cfg.SiderTLS,
+		Timeout: time.Duration(cfg.SiderTimeoutMS) * time.Millisecond,
+		Process: process,
+	})
+	if err != nil || bus == nil {
+		slog.Error("sider disabled: continuing on Postgres alone", "addr", cfg.SiderAddr, "err", err)
+		return nil
+	}
+	slog.Info("sider live views enabled", "addr", cfg.SiderAddr, "tls", cfg.SiderTLS, "token_set", cfg.SiderToken != "",
+		"timeout_ms", cfg.SiderTimeoutMS, "rate_llm_per_min", cfg.RateLLMPerMin, "rate_inbox_per_min", cfg.RateInboxPerMin)
+	// Reachability is reported in the background only; the bus itself logs
+	// later state transitions.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := bus.Ping(ctx); err != nil {
+			slog.Warn("sider not reachable yet; live views fall back to Postgres polling", "addr", cfg.SiderAddr, "err", err)
+		}
+	}()
+	return bus
 }
 
 func dialTemporal(cfg config.Config, dc converter.DataConverter) (client.Client, error) {

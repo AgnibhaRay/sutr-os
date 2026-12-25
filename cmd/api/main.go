@@ -106,7 +106,10 @@ func main() {
 		RateLLMPerMin:   cfg.RateLLMPerMin,
 		RateInboxPerMin: cfg.RateInboxPerMin,
 	})
-	store.Changes = storeSink(bus, nil)
+	// The API's own commits invalidate this process's live views and read
+	// cache synchronously (read-your-writes) before the hint goes to Sider.
+	// Without a bus Store.Changes stays a nil interface.
+	store.Changes = storeSink(bus, apiServer.WrapChangeSink)
 
 	// apiServer.Close ends the shared SSE feeds and hub subscriptions.
 	// http.Server.Shutdown does not cancel request contexts, so the server

@@ -4,6 +4,8 @@
 package ledger
 
 import (
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
+
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +24,18 @@ var ErrNotFound = errors.New("not found")
 // Store wraps a pgx connection pool.
 type Store struct {
 	Pool *pgxpool.Pool
+	// Changes, when set, receives an id-only hint after each write commits
+	// (never inside a transaction). Nil means no hints. A sink must never
+	// block or fail the write; see internal/changes.
+	Changes changes.Sink
+}
+
+// changed forwards a post-commit hint to s.Changes, if any.
+func (s *Store) changed(ctx context.Context, c changes.Change) {
+	if s == nil || s.Changes == nil || c.Tenant == "" {
+		return
+	}
+	s.Changes.Changed(ctx, c)
 }
 
 // Open connects to Postgres with a production-tuned pgxpool sized for concurrent

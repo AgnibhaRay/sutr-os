@@ -62,7 +62,21 @@ type changeSub interface {
 }
 
 // busSource adapts *sider.Bus to changeSource.
-type busSource struct{ bus *sider.Bus }
+type busSource struct {
+	bus *sider.Bus
+	// probing and lastProbe (unix nanos) pace recovery pings: Bus.Healthy
+	// only turns true again after a command succeeds, and an idle API
+	// process may send none, so the hub would stay in polling mode forever.
+	probing   *atomic.Bool
+	lastProbe *atomic.Int64
+}
+
+// busProbeEvery is the pace of recovery pings while the bus is unhealthy.
+const busProbeEvery = time.Second
+
+func newBusSource(b *sider.Bus) busSource {
+	return busSource{bus: b, probing: new(atomic.Bool), lastProbe: new(atomic.Int64)}
+}
 
 func (b busSource) SubscribeTenant(ctx context.Context, tenant string) (changeSub, error) {
 	sub, err := b.bus.SubscribeTenant(ctx, tenant)
@@ -75,7 +89,27 @@ func (b busSource) SubscribeTenant(ctx context.Context, tenant string) (changeSu
 	return sub, nil
 }
 
-func (b busSource) Healthy() bool { return b.bus.Healthy() }
+// Healthy reports b.bus.Healthy. While it is false it also starts at most one
+// background Ping per busProbeEvery, so the bus can recover without traffic.
+// It never blocks.
+func (b busSource) Healthy() bool {
+	if b.bus.Healthy() {
+		return true
+	}
+	if b.probing == nil || b.bus == nil {
+		return false
+	}
+	now := time.Now().UnixNano()
+	if now-b.lastProbe.Load() < int64(busProbeEvery) || !b.probing.CompareAndSwap(false, true) {
+		return false
+	}
+	b.lastProbe.Store(now)
+	go func() {
+		defer b.probing.Store(false)
+		_ = b.bus.Ping(context.Background()) // bounded by the bus timeout; result feeds Healthy
+	}()
+	return false
+}
 
 type hubError string
 

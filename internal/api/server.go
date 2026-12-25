@@ -152,7 +152,7 @@ func NewServer(opts Options) *Server {
 		RateInboxPerMin:       opts.RateInboxPerMin,
 	}
 	if opts.Bus != nil {
-		s.live = newLiveState(s, busSource{bus: opts.Bus})
+		s.live = newLiveState(s, newBusSource(opts.Bus))
 		s.limiter = opts.Bus
 	}
 	return s

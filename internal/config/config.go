@@ -34,6 +34,15 @@ type Config struct {
 	LLMRateLimit          float64
 	WorkerMaxActivity     int
 	WorkerMaxWorkflow     int
+	// Sider (optional). Empty SiderAddr means Sider is not used at all and
+	// sutr-os behaves exactly as without it. Postgres and Temporal stay the
+	// source of truth; Sider only carries change signals and rate counters.
+	SiderAddr       string // host:port of the Sider RESP listener
+	SiderToken      string // required whenever SiderAddr is not loopback
+	SiderTLS        bool   // dial Sider over TLS (system roots, ServerName = host)
+	SiderTimeoutMS  int    // per-call deadline for every Sider command
+	RateLLMPerMin   int    // per-tenant requests/min on /ask, /manage, /agents/run, /agents/manager/goal (0 = off)
+	RateInboxPerMin int    // per-tenant requests/min on /inbox (0 = off)
 }
 
 // Load reads env vars with local-dev defaults matching docker-compose.yml.
@@ -81,6 +90,14 @@ func Load() Config {
 		LLMRateLimit:          envFloat("LLM_ACTIVITIES_PER_SECOND", 10),
 		WorkerMaxActivity:     envInt("WORKER_MAX_CONCURRENT_ACTIVITIES", cpus*32),
 		WorkerMaxWorkflow:     envInt("WORKER_MAX_CONCURRENT_WORKFLOWS", cpus*64),
+		SiderAddr:             strings.TrimSpace(os.Getenv("SUTR_SIDER_ADDR")),
+		SiderToken:            os.Getenv("SUTR_SIDER_TOKEN"),
+		SiderTLS:              truthy(os.Getenv("SUTR_SIDER_TLS")),
+		SiderTimeoutMS:        envInt("SUTR_SIDER_TIMEOUT_MS", 250),
+		// Rate limits need Sider (counters are shared by every API process) and
+		// are off unless set; when Sider is unreachable they fail open.
+		RateLLMPerMin:   envInt("SUTR_RATE_LLM_PER_MIN", 0),
+		RateInboxPerMin: envInt("SUTR_RATE_INBOX_PER_MIN", 0),
 	}
 }
 
@@ -170,6 +187,10 @@ func IsLoopbackAddr(addr string) bool {
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
+
+// SiderEnabled reports whether a Sider address is configured. It says nothing
+// about whether Sider is reachable or whether the token rule is met.
+func (c Config) SiderEnabled() bool { return c.SiderAddr != "" }
 
 // AuthEnabled reports whether any API authentication is configured.
 func (c Config) AuthEnabled() bool {

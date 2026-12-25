@@ -13,6 +13,7 @@ require (
 )
 
 require (
+	github.com/AgnibhaRay/sider/v2 v2.2.0 // indirect
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
 	github.com/buger/jsonparser v1.1.2 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect

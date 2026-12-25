@@ -248,6 +248,30 @@ the load comparison with and without Sider.
 
 ## Measured results
 
-_To be filled in by the benchmark run: Postgres transactions and rows per second while idle, and
-change-to-frame latency (p50/p95/max), for 1, 20 and 100 SSE clients on one and on two API
-processes, with Sider off and on, plus behaviour while Sider is killed and restarted._
+Measured on 2026-12-25 on one laptop (Apple Silicon, Postgres 17 and Temporal local, Sider 2.2.0
+local with a token, demo schedules off, no LLM key). The same load script ran against the
+pre-Sider binaries (`6f8dff9`), this branch with `SUTR_SIDER_ADDR` empty, and this branch with Sider,
+one after another on a quiet database. "xact/s" is `xact_commit + xact_rollback` per second for the
+sutr database over a 20 s idle window; latency is from the restock response to the first
+`/live-stream` frame carrying the new `available_meters`, over 8 restocks per run.
+
+| Setup | Clients | Baseline xact/s | Sider off xact/s | Sider on xact/s | Baseline p50 / p95 | Sider on p50 / p95 |
+|---|---|---|---|---|---|---|
+| 1 API | 0 | 0.6 | 0.7 | 0.7 | - | - |
+| 1 API | 1 | 31.0 | 31.5 | 10.6 | 377 / 717 ms | 80 / 85 ms |
+| 1 API | 20 | 321.4 | 321.3 | 7.1 | 503 ms / 1.21 s | 73 / 81 ms |
+| 1 API | 100 | 1468.4 | 1464.8 | 6.6 | 598 / 974 ms | 84 / 92 ms |
+| 2 APIs | 20 | 356.4 | 356.3 | 16.7 | 450 ms / 1.19 s | 80 / 97 ms |
+| 2 APIs | 100 | 1492.2 | 1494.5 | 13.1 | 614 ms / 1.27 s | 87 / 96 ms |
+| 1 API, `/agent-stream` | 20 | 123.9 | 123.4 | 3.2 | - | - |
+
+No frame was missed in any run. Sider off matches the baseline within noise. With Sider the idle
+load no longer grows with the number of viewers: it is about one build per API process per 5 s
+safety interval, plus the session feeds' Temporal-side checks.
+
+Kill and restart (10 clients on two APIs, 12 restocks, Sider SIGKILLed after ~16 s and restarted
+12 s later): 0 of 120 frames missed, p50 80 ms, p95 301 ms, max 885 ms (frames during the outage
+arrive on the old poll interval). Each API logged one `sider subscriptions down` line (and the one
+taking writes one `sider unreachable` line), then `live again` / `reachable again`; those
+recovery lines are held back by the 30 s log rate limit. A run right after the restart was back to
+p50 78 ms / p95 88 ms.

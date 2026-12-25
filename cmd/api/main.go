@@ -209,14 +209,13 @@ func openSider(cfg config.Config, process string) *sider.Bus {
 	}
 	slog.Info("sider live views enabled", "addr", cfg.SiderAddr, "tls", cfg.SiderTLS, "token_set", cfg.SiderToken != "",
 		"timeout_ms", cfg.SiderTimeoutMS, "rate_llm_per_min", cfg.RateLLMPerMin, "rate_inbox_per_min", cfg.RateInboxPerMin)
-	// Reachability is reported in the background only; the bus itself logs
-	// later state transitions.
+	// Probe reachability in the background. The bus logs the result itself
+	// (one line per state change, without the token), so nothing is logged
+	// here: a second warning would report the same state twice.
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if err := bus.Ping(ctx); err != nil {
-			slog.Warn("sider not reachable yet; live views fall back to Postgres polling", "addr", cfg.SiderAddr, "err", err)
-		}
+		_ = bus.Ping(ctx)
 	}()
 	return bus
 }

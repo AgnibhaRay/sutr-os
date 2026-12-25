@@ -5,11 +5,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/AryaMajumder38/sutr-os/internal/changes"
+	"github.com/AryaMajumder38/sutr-os/internal/config"
 	"github.com/AryaMajumder38/sutr-os/internal/sider"
 )
 
@@ -134,5 +136,42 @@ func TestStoreSinkNeverTypedNil(t *testing.T) {
 	s.Changed(context.Background(), changes.Change{Tenant: "t"})
 	if len(got) != 1 {
 		t.Fatalf("wrapped sink not used: %v", got)
+	}
+}
+
+// Sider down at startup: the bus reports the state once; openSider must not
+// add a second warning for the same transition.
+func TestOpenSiderUnreachableLogsOneWarning(t *testing.T) {
+	h := &recordHandler{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(h))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	bus := openSider(config.Config{SiderAddr: closedLoopbackAddr(t), SiderTimeoutMS: 250}, "api")
+	if bus == nil {
+		t.Fatal("openSider returned nil for a loopback address")
+	}
+	defer bus.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for len(h.atLeast(slog.LevelWarn)) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond) // let the ping goroutine finish
+	warns := h.atLeast(slog.LevelWarn)
+	if len(warns) != 1 {
+		t.Fatalf("warnings = %q; want exactly one", warns)
+	}
+	if !strings.Contains(warns[0], "sider unreachable") {
+		t.Fatalf("warning = %q; want the bus's own state line", warns[0])
+	}
+	infos := 0
+	for _, m := range h.atLeast(slog.LevelInfo) {
+		if strings.Contains(m, "enabled") {
+			infos++
+		}
+	}
+	if infos != 1 {
+		t.Fatalf("want one 'enabled' info line, got %d", infos)
 	}
 }

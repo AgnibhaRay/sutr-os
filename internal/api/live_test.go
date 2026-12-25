@@ -768,3 +768,14 @@ func TestHub_GenCountsEveryEvent(t *testing.T) {
 		t.Fatalf("resync flags %v", got)
 	}
 }
+
+func TestReadCache_EvictsExpiredOnInsert(t *testing.T) {
+	c := newReadCache(100)
+	c.ttl = 20 * time.Millisecond
+	c.store("a", 1, LiveOrchestrationSnapshot{})
+	time.Sleep(30 * time.Millisecond)
+	c.store("b", 1, LiveOrchestrationSnapshot{})
+	if _, ok := c.get("a"); ok || c.size() != 1 {
+		t.Fatal("expired entry kept")
+	}
+}

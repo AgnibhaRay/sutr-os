@@ -53,7 +53,9 @@ func (c *readCache) store(tenant string, gen uint64, snap LiveOrchestrationSnaps
 	if old, ok := c.entries[tenant]; ok && old.gen > gen {
 		return
 	}
-	if _, ok := c.entries[tenant]; !ok && len(c.entries) >= c.max {
+	if _, ok := c.entries[tenant]; !ok {
+		// New tenant: drop expired entries (they can never be served), then
+		// the oldest one if still at the bound.
 		for k, e := range c.entries {
 			if now.Sub(e.at) >= c.ttl {
 				delete(c.entries, k)

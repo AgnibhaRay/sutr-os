@@ -87,11 +87,12 @@ type tenantSignal struct {
 	tenant string // changes.TenantKey form
 
 	// guarded by h.mu
-	refs       int
-	lingerSeq  uint64
-	lingerTmr  *time.Timer
-	stopped    bool
-	stopCh     chan struct{}
+	refs      int
+	lingerSeq uint64
+	lingerTmr *time.Timer
+	stopped   bool
+	stopCh    chan struct{} // closed by stopLocked
+
 	isLive     atomic.Bool
 	generation atomic.Uint64
 

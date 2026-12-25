@@ -550,3 +550,34 @@ func TestSubscribeAfterCloseAndSubCloseIdempotent(t *testing.T) {
 		t.Fatal("Allow after Close refused")
 	}
 }
+
+// Review round 2: closing a subscription while Sider is still down is not a
+// recovery: drop must not log "up", now or when the quiet period ends, and
+// the next outage must be logged afresh.
+func TestStateLogDropIsNotRecovery(t *testing.T) {
+	var mu sync.Mutex
+	var got []bool
+	s := &stateLog{every: 50 * time.Millisecond, emit: func(down bool, _ int, _ error) {
+		mu.Lock()
+		got = append(got, down)
+		mu.Unlock()
+	}}
+	s.add(1, errors.New("refused")) // logged: down
+	s.drop()                        // subscription closed while still down
+	time.Sleep(150 * time.Millisecond)
+	mu.Lock()
+	if len(got) != 1 || !got[0] {
+		t.Fatalf("after drop: %v, want [down]", got)
+	}
+	mu.Unlock()
+	s.add(1, errors.New("refused")) // a new outage is reported again
+	time.Sleep(150 * time.Millisecond)
+	s.add(-1, nil) // real resync: recovery
+	time.Sleep(150 * time.Millisecond)
+	s.stop()
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []bool{true, true, false}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("log sequence %v, want %v", got, want)
+	}
+}

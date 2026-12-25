@@ -264,9 +264,11 @@ func (f *feed) run() {
 	res := f.doBuild(true)
 	if res.err != nil {
 		// An unknown tenant must not keep its subscription for the linger.
-		// Session feeds are skipped: their ErrNotFound means an unknown
-		// session, not an unknown tenant.
-		if errors.Is(res.err, ledger.ErrNotFound) && f.spec.key.kind != feedKindSession {
+		// For session feeds ErrNotFound may mean only an unknown session;
+		// notFound ignores signals that already had a successful build, so a
+		// watched tenant keeps its linger and at worst a brand-new tenant
+		// whose first request names a bad session loses it once.
+		if errors.Is(res.err, ledger.ErrNotFound) {
 			f.lv.hub.notFound(f.spec.key.tenant)
 		}
 		// Unregister first so a new viewer starts a fresh feed instead of
@@ -488,8 +490,8 @@ func (lv *liveState) buildLiveShared(ctx context.Context, tenant string) (LiveOr
 
 // ---- SSE serving ----
 
-// serveFeed is the shared-feed version of the three SSE handlers. It reports
-// false when the live state is closed and the caller should use the old path.
+// serveFeed is the shared-feed version of the three SSE handlers. It always
+// reports true (handled); after Close it answers 503 rather than falling back.
 func (s *Server) serveFeed(w http.ResponseWriter, r *http.Request, spec feedSpec, notFoundMsg, failMsg string) bool {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
@@ -501,7 +503,10 @@ func (s *Server) serveFeed(w http.ResponseWriter, r *http.Request, spec feedSpec
 	}
 	f, v, leave := s.live.join(spec)
 	if f == nil {
-		return false
+		// Closed for shutdown. The old loop would hold Shutdown until its
+		// deadline (request contexts are not cancelled), so refuse instead.
+		writeErr(w, 503, "server shutting down")
+		return true
 	}
 	defer leave()
 

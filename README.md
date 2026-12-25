@@ -144,8 +144,8 @@ an id-only change hint (`sutr:changed:<tenant>`) after each commit; each API pro
 shared feed per tenant (and per agent session) that rebuilds only when a hint arrives or a 5 s
 safety timer fires, and a short-lived (2 s) per-tenant read cache serves `/live-snapshot` and
 `/dashboard`. Each API process invalidates that cache for its own writes before the write returns,
-so a read right after a write on the same process never sees the old state. Sider also holds
-fixed-window per-tenant rate counters for `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`
+so a read right after a write on the same process never sees the old state. When a limit is set (`SUTR_RATE_*_PER_MIN`, off by default), Sider
+also holds fixed-window per-tenant rate counters for `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`
 and verified `/inbox` calls. Postgres and Temporal stay the source of truth: no snapshot or PII goes
 into Sider, nothing about money, stock, approvals or budgets depends on it, and while Sider is down,
 slow or failing, streams poll at the old interval and `/live-snapshot` and `/dashboard` run their

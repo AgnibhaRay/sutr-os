@@ -83,8 +83,8 @@ Only the API subscribes.
 | Wrong token | Same as down: commands fail, the process keeps working on Postgres. |
 | Publish queue full (1024) | The hint is dropped and counted; the safety timer covers it. |
 | More than 1024 tenants watched in one API process | Tenants past the cap get a signal that is never live: their views poll Postgres and skip the cache, as without Sider. |
-| Unknown tenant id | The first build answers 404 as before; its subscription is released at once, not kept for the 60 s linger. |
-| Shutdown | When HTTP shutdown starts, the API ends its shared feeds and subscriptions, so open SSE streams return instead of holding shutdown until its 10 s deadline. `Bus.Close` then flushes queued hints in pipelined batches (one round trip per batch) for at most about 500 ms. |
+| Unknown tenant id | The first build answers 404 as before; its subscription is released at once, not kept for the 60 s linger (also on the agent-session stream, unless the tenant already had a successful build). |
+| Shutdown | When HTTP shutdown starts, the API ends its shared feeds and subscriptions, so open SSE streams return instead of holding shutdown until its 10 s deadline; a stream request that arrives after that gets `503 server shutting down`. `Bus.Close` then flushes queued hints in pipelined batches (one round trip per batch) for at most about 500 ms. |
 
 Logging follows state, not traffic: one warning per kind (commands; in the API also
 subscriptions) when Sider becomes unreachable, one info line when it recovers, repeats at most
@@ -111,7 +111,7 @@ Rate limits:
 - for `/inbox`, apply only to verified callers (a valid `X-Hub-Signature-256` HMAC or Bearer
   token). When `/inbox` accepts unverified requests (no `SUTR_WEBHOOK_SECRET`, and auth off or
   `SUTR_ALLOW_UNSIGNED_WEBHOOKS=true`), those requests are neither counted nor limited;
-- answer `429` with `Retry-After` (whole seconds, rounded up) and the body `rate limit exceeded`;
+- answer `429` with `Retry-After` (whole seconds, rounded up) and the JSON body `{"error":"rate limit exceeded"}` (the same shape as every other API error);
 - fail open: if Sider is unreachable, slow or erroring, the request is allowed;
 - are per tenant, shared by every API process. They are not per user: the API has no stable
   principal id, and the `/inbox` sender is free text;

@@ -86,7 +86,7 @@ func (s *TenantSub) run() {
 	down := false
 	defer func() {
 		if down {
-			s.b.subLog.add(-1, nil)
+			s.b.subLog.drop() // closed while down: not a recovery
 		}
 		s.b.subsMu.Lock()
 		delete(s.b.subs, s)

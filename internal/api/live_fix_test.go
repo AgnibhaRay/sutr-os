@@ -400,3 +400,53 @@ func TestDashboard_NotLiveUsesOldPathOnly(t *testing.T) {
 		t.Fatalf("live builder ran %d times while Sider was down", n)
 	}
 }
+
+// Review round 2: an unknown tenant on the session stream must not keep its
+// subscription for the linger either; a watched tenant with a bad session id
+// keeps its signal.
+func TestHub_UnknownTenantSessionStreamStopsWithoutLinger(t *testing.T) {
+	src := newFakeSource(true)
+	fx := newLiveFixture(t, Options{}, src, testLiveConfig())
+	fx.srv.live.hub.linger = time.Hour
+	wf := "agent:" + tenantA + ":ops:missing"
+	fx.data.errs[tenantA+"|"+wf] = ledger.ErrNotFound
+	c := openSSE(t, fx.hc, fx.ts.URL+"/v1/tenants/"+tenantA+"/agent-sessions/"+wf+"/stream", nil)
+	if c.status != 404 {
+		t.Fatalf("stream %d", c.status)
+	}
+	waitFor(t, time.Second, "unknown tenant dropped (session stream)", func() bool { return fx.srv.live.hub.size() == 0 && src.openSubs() == 0 })
+
+	// Tenant B is watched (built once); a bad session id must not drop it.
+	live := openSSE(t, fx.hc, liveURL(fx, tenantB), nil)
+	live.next(t, 2*time.Second)
+	defer live.close()
+	wfB := "agent:" + tenantB + ":ops:missing"
+	fx.data.errs[tenantB+"|"+wfB] = ledger.ErrNotFound
+	bad := openSSE(t, fx.hc, fx.ts.URL+"/v1/tenants/"+tenantB+"/agent-sessions/"+wfB+"/stream", nil)
+	if bad.status != 404 {
+		t.Fatalf("bad session %d", bad.status)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if fx.srv.live.hub.size() != 1 || src.openSubs() != 1 {
+		t.Fatalf("watched tenant lost its signal: size=%d subs=%d", fx.srv.live.hub.size(), src.openSubs())
+	}
+}
+
+// Review round 2: a stream request that arrives after Close (the shutdown
+// hook) must not fall back to the old loop, which would hold Shutdown.
+func TestLive_StreamAfterCloseIs503(t *testing.T) {
+	src := newFakeSource(true)
+	fx := newLiveFixture(t, Options{}, src, testLiveConfig())
+	_ = fx.srv.Close()
+	for _, p := range []string{"/live-stream", "/agent-stream", "/agent-sessions/agent:x/stream"} {
+		c := openSSE(t, fx.hc, fx.ts.URL+"/v1/tenants/"+tenantA+p, nil)
+		if c.status != 503 {
+			t.Fatalf("%s after Close: status %d, want 503", p, c.status)
+		}
+		select {
+		case <-c.done:
+		case <-time.After(time.Second):
+			t.Fatalf("%s after Close: response did not end", p)
+		}
+	}
+}

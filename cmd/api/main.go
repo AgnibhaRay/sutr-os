@@ -115,8 +115,9 @@ func main() {
 	// http.Server.Shutdown does not cancel request contexts, so the server
 	// registers it as a shutdown hook: open streams return as soon as
 	// Shutdown starts, instead of holding it until its deadline. Streams
-	// opened after that take the old polling path. The deferred call is an
-	// idempotent backstop for the error exit, and runs before bus.Close.
+	// opened after that get 503. The deferred call is an idempotent no-op on
+	// that path and runs before bus.Close; the listener-error exit below
+	// closes explicitly because os.Exit skips defers.
 	defer apiServer.Close()
 	srv := newHTTPServer(cfg.HTTPAddr, apiServer.Routes(), func() { _ = apiServer.Close() })
 
@@ -146,7 +147,13 @@ func main() {
 	select {
 	case err := <-errCh:
 		if err != nil {
-			log.Fatal(err)
+			slog.Error("http server failed", "err", err)
+			_ = apiServer.Close()
+			if bus != nil {
+				_ = bus.Close() // flush queued hints; os.Exit skips defers
+			}
+			store.Close()
+			os.Exit(1)
 		}
 	case <-ctx.Done():
 		slog.Info("shutting down api gracefully")

@@ -20,7 +20,7 @@ docker compose --profile demo down -v
 docker compose --profile full up --build -d
 ```
 
-**Optional — Sider v2.2 bus (off by default; opt-in profile `sider`):** pushes live-view updates on each Postgres commit instead of per-tab polling, and enables per-tenant rate limits. api and worker start and work the same without it (no `depends_on`), and fall back to polling if it goes down. See [docs/SIDER.md](./docs/SIDER.md).
+**Optional — Sider v2.2 bus (off by default; opt-in profile `sider`):** pushes live-view updates on each Postgres commit instead of per-tab polling, and makes the optional per-tenant rate limits available (`SUTR_RATE_LLM_PER_MIN` / `SUTR_RATE_INBOX_PER_MIN` > 0; default 0 = off). api and worker start and work the same without it (no `depends_on`), and fall back to polling if it goes down. See [docs/SIDER.md](./docs/SIDER.md).
 ```bash
 export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)"   # never print it
 export SUTR_SIDER_ADDR=sider:4000

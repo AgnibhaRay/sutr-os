@@ -881,11 +881,14 @@ func (s *Server) inbox(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 413, "request payload too large")
 		return
 	}
+	// verified: the caller passed the HMAC or the Bearer check below.
+	verified := false
 	if s.WebhookSecret != "" {
 		if !verifyHMAC256(rawBody, r.Header.Get("X-Hub-Signature-256"), s.WebhookSecret) {
 			writeErr(w, 401, "invalid webhook signature")
 			return
 		}
+		verified = true
 	} else if s.authEnabled() && !s.AllowUnsignedWebhooks {
 		// DDQ Finding #6: when API auth is enabled without a webhook secret, do not
 		// leave /inbox open to anonymous callers — require a valid Bearer token.
@@ -902,9 +905,13 @@ func (s *Server) inbox(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 403, "cross-tenant access denied")
 			return
 		}
+		verified = true
 	}
-	// Rate limit only after the caller proved itself (HMAC or Bearer above).
-	if !s.allowRate(w, r, rateGroupInbox) {
+	// Rate limit only verified callers (HMAC or Bearer above). With unsigned
+	// webhooks allowed, or auth off and no secret, nobody is verified and the
+	// limit is skipped: otherwise an anonymous flood could use up the
+	// tenant's quota and get its real webhook traffic refused.
+	if verified && !s.allowRate(w, r, rateGroupInbox) {
 		return
 	}
 

@@ -57,7 +57,8 @@ services:
       # Optional Sider (profile "sider", see docs/SIDER.md): export
       # SUTR_SIDER_ADDR=sider:4000 and SIDER_AUTH_TOKEN. Empty address = no
       # Sider and unchanged behaviour. Rate limits need Sider; 0/empty = off;
-      # the /inbox limit counts only verified (HMAC or Bearer) callers.
+      # the /inbox limit counts only verified (HMAC or Bearer) callers, and
+      # none when unsigned webhooks are allowed without a secret.
       SUTR_SIDER_ADDR: ${SUTR_SIDER_ADDR:-}
       SUTR_SIDER_TOKEN: ${SIDER_AUTH_TOKEN:-}
       SUTR_RATE_LLM_PER_MIN: ${SUTR_RATE_LLM_PER_MIN:-}

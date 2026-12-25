@@ -119,7 +119,7 @@ Key environment variables (all optional; defaults match `docker-compose.yml`):
 - `DATABASE_APP_URL` (optional: `sutr_app` URL for the RLS test; derived from `DATABASE_URL` when unset)
 - `WORKER_MAX_CONCURRENT_ACTIVITIES`, `WORKER_MAX_CONCURRENT_WORKFLOWS`
 - `SUTR_SIDER_ADDR` (optional, api + worker: Sider `host:port`; empty = Sider not used and behaviour unchanged), `SUTR_SIDER_TOKEN` (required unless the address is loopback; startup logs one error and runs without Sider otherwise; always required against the compose `sider`, even through `127.0.0.1:4000`, or every command fails auth and the stack runs on polling; never logged), `SUTR_SIDER_TLS` (default `false`), `SUTR_SIDER_TIMEOUT_MS` (per-command deadline, default `250`)
-- `SUTR_RATE_LLM_PER_MIN` (api: per-tenant requests/min on `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`), `SUTR_RATE_INBOX_PER_MIN` (api: per-tenant `/inbox` per minute, counting only verified HMAC or Bearer callers); default `0` = off, need Sider, fail open when it is unreachable; refusals are `429` with `Retry-After`
+- `SUTR_RATE_LLM_PER_MIN` (api: per-tenant requests/min on `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`), `SUTR_RATE_INBOX_PER_MIN` (api: per-tenant `/inbox` per minute, counting only verified HMAC or Bearer callers, none when `SUTR_ALLOW_UNSIGNED_WEBHOOKS=true` without a webhook secret); default `0` = off, need Sider, fail open when it is unreachable; refusals are `429` with `Retry-After`
 - `SIDER_AUTH_TOKEN` (compose only: the `sider` service refuses to start without it; also passed to api/worker as `SUTR_SIDER_TOKEN`)
 - `SIDER_BIN` (tests only: path to a Sider 2.2.x server binary. The real-Sider tests use `SIDER_BIN` (a Sider 2.2.x server binary; a missing path or another version fails), else a `sider` 2.2.x on `PATH`, and skip if neither is found)
 
@@ -206,7 +206,7 @@ With `bin/api` and `bin/worker` running, test `POST /v1/tenants/{tenant}/manage`
 
 ### Check 8: Performance & Concurrency Benchmarking
 Run load tests against the running stack and report concrete numbers:
-1. **Dashboard fan-out latency:** Benchmark `GET /v1/tenants/{tenant}/dashboard` with 20–50 concurrent clients (measures the 12-query `errgroup` fan-out over `pgxpool`). Check p50, p95, p99, error rate, and Postgres connection count.
+1. **Dashboard fan-out latency:** Benchmark `GET /v1/tenants/{tenant}/dashboard` with 20–50 concurrent clients (measures the 12-query `errgroup` fan-out over `pgxpool`). Run it with `SUTR_SIDER_ADDR` empty: with Sider live, `/dashboard` is answered from a 2 s per-tenant in-process cache and a miss builds the full live snapshot, so the numbers would be cache hits. Optionally report a second run with Sider and label it as such. Check p50, p95, p99, error rate, and Postgres connection count.
 2. **Webhook burst & deduplication:** Fire 100 concurrent `POST /v1/tenants/{tenant}/inbox` requests (50 unique messages + 50 duplicate `external_id` retries). Verify zero 5xx errors, exact duplicate detection (`"duplicate": true`), and clean Temporal worker processing.
 3. **Multi-order concurrency:** Spawn 10–20 simultaneous orders and monitor worker CPU/RSS memory, goroutine count, and Temporal task queue lag.
 4. **Horizontal worker scaling:** Start **2–3 concurrent `./bin/worker` processes** on `sutr-fleet`, kill one mid-load, and verify remaining workers seamlessly absorb all tasks with zero duplicate payouts or dropped signals.

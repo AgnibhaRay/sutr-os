@@ -216,7 +216,10 @@ func errClass(err error) string {
 	switch {
 	case err == nil:
 		return "unknown"
-	case strings.Contains(err.Error(), "authentication failed"):
+	case strings.Contains(err.Error(), "authentication failed"),
+		errors.As(err, &srv) && strings.HasPrefix(string(srv), "NOAUTH"):
+		// "authentication failed" is the client's wrap of a refused token;
+		// NOAUTH is the server's reply when no token was sent at all.
 		return "auth"
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &ne) && ne.Timeout():
 		return "timeout"

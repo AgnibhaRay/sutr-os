@@ -357,3 +357,28 @@ func TestIntegrationGoroutinesReturnAfterClose(t *testing.T) {
 		t.Fatalf("stats %+v", st)
 	}
 }
+
+// An empty token against a Sider that requires one (the compose setup reached
+// through 127.0.0.1) gets NOAUTH replies. That must be logged once, as an
+// auth problem, and every call must still fail open.
+func TestIntegrationEmptyTokenIsAuthClass(t *testing.T) {
+	srv := sidertest.Start(t)
+	b, h := newTestBus(t, srv.Addr, "")
+	ctx := context.Background()
+	if err := b.Ping(ctx); err == nil {
+		t.Fatal("Ping succeeded without a token")
+	}
+	if ok, _ := b.Allow(ctx, "sutr:rl:t1:llm", 1, time.Minute); !ok {
+		t.Fatal("Allow refused without a token (must fail open)")
+	}
+	time.Sleep(300 * time.Millisecond)
+	if w := h.count(slog.LevelWarn); w != 1 {
+		t.Fatalf("warn lines = %d, want 1:\n%s", w, h.all())
+	}
+	if !strings.Contains(h.all(), "class=auth") {
+		t.Fatalf("NOAUTH not classed as auth:\n%s", h.all())
+	}
+	if strings.Contains(h.all(), srv.Token) {
+		t.Fatal("token logged")
+	}
+}

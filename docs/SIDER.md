@@ -113,7 +113,10 @@ Rate limits:
   anyone could call those routes anyway);
 - for `/inbox`, apply only to verified callers (a valid `X-Hub-Signature-256` HMAC or Bearer
   token). When `/inbox` accepts unverified requests (no `SUTR_WEBHOOK_SECRET`, and auth off or
-  `SUTR_ALLOW_UNSIGNED_WEBHOOKS=true`), those requests are neither counted nor limited;
+  `SUTR_ALLOW_UNSIGNED_WEBHOOKS=true`), those requests are neither counted nor limited. In that
+  mode `/inbox` does not check a Bearer token at all, so a caller that sends a valid one is not
+  counted either: the inbox limit only works with `SUTR_WEBHOOK_SECRET` set, or with auth on and
+  unsigned webhooks off;
 - answer `429` with `Retry-After` (whole seconds, rounded up) and the JSON body `{"error":"rate limit exceeded"}` (the same shape as every other API error);
 - fail open: if Sider is unreachable, slow or erroring, the request is allowed;
 - are per tenant, shared by every API process. They are not per user: the API has no stable
@@ -181,7 +184,9 @@ because written data is already in the operating system's page cache.
 - Host binaries that reach the compose sider through `127.0.0.1:4000` still need
   `SUTR_SIDER_TOKEN`. The loopback exemption only lets the client start without a token; it is
   meant for a local sider started without one. Against the compose sider an empty token makes
-  every command fail auth, and the stack silently runs on polling with rate limits open.
+  every command fail with `NOAUTH`. It is not silent: api and worker log `sider unreachable;
+  continuing without it` (`class=auth`), the API also `sider subscriptions down` once a viewer
+  connects, and the stack then runs on polling with rate limits open.
 - Only the RESP port is published, on the host's loopback (`127.0.0.1:4000`). The HTTP port (4001)
   stays inside the container for the `/ready` healthcheck.
 - Traffic is plain TCP unless `SUTR_SIDER_TLS=true` (system roots, server name = host). Across

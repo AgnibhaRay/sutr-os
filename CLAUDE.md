@@ -34,14 +34,14 @@ make reset && make build
 ./bin/api &
 (cd web && npm install && npm run build && npm run start) &
 ```
-To use Sider with local binaries, export the token first, then start Sider and point both binaries at it:
+To use Sider with local binaries, run these **instead of** the `./bin/worker &` and `./bin/api &` lines above (or stop those first: a second api cannot bind `:8080` and exits, leaving the one without Sider serving). Export the token first, then start Sider and point both binaries at it:
 ```bash
 export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)"   # never print it
 docker compose --profile sider up -d sider          # or a local sider binary on 127.0.0.1:4000
 SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" ./bin/worker &
 SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" ./bin/api &
 ```
-The compose `sider` always checks the token, even through `127.0.0.1:4000`, so `SUTR_SIDER_TOKEN` must be set (an empty one makes every Sider command fail auth and the stack silently polls); only a local sider started without a token can be used without one. Optional rate limits (API only, need Sider, fail open): `SUTR_RATE_LLM_PER_MIN`, `SUTR_RATE_INBOX_PER_MIN` (0 = off; the inbox limit counts only verified HMAC or Bearer callers).
+The compose `sider` always checks the token, even through `127.0.0.1:4000`, so `SUTR_SIDER_TOKEN` must be set (an empty one makes every Sider command fail with `NOAUTH`: api and worker log `sider unreachable` with `class=auth`, the API also `sider subscriptions down`, and the stack runs on polling with rate limits open); only a local sider started without a token can be used without one. Optional rate limits (API only, need Sider, fail open): `SUTR_RATE_LLM_PER_MIN`, `SUTR_RATE_INBOX_PER_MIN` (0 = off; the inbox limit counts only verified HMAC or Bearer callers; with `SUTR_ALLOW_UNSIGNED_WEBHOOKS=true` and no webhook secret no Bearer check runs on `/inbox`, so nothing is counted).
 
 > **Live LLM vs. Offline Mode:**
 > - Everything boots and passes all deterministic + offline-agent checks **with zero API keys**.

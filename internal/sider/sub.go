@@ -102,6 +102,10 @@ func (s *TenantSub) run() {
 		case !isDown && down:
 			down = false
 			s.b.subLog.add(-1, nil)
+		case !isDown:
+			// Live without having been down itself: still report a
+			// recovery left standing by subscriptions dropped while down.
+			s.b.subLog.up()
 		}
 	})
 }

@@ -432,21 +432,27 @@ func TestHub_UnknownTenantSessionStreamStopsWithoutLinger(t *testing.T) {
 	}
 }
 
-// Review round 2: a stream request that arrives after Close (the shutdown
-// hook) must not fall back to the old loop, which would hold Shutdown.
-func TestLive_StreamAfterCloseIs503(t *testing.T) {
+// Review rounds 2-3: a stream request that arrives after Close (the shutdown
+// hook) must neither fall back to the old loop, which would hold Shutdown,
+// nor answer non-200, which makes EventSource stop reconnecting for good:
+// the connection is dropped so the browser retries.
+func TestLive_StreamAfterCloseAbortsConnection(t *testing.T) {
 	src := newFakeSource(true)
 	fx := newLiveFixture(t, Options{}, src, testLiveConfig())
 	_ = fx.srv.Close()
 	for _, p := range []string{"/live-stream", "/agent-stream", "/agent-sessions/agent:x/stream"} {
-		c := openSSE(t, fx.hc, fx.ts.URL+"/v1/tenants/"+tenantA+p, nil)
-		if c.status != 503 {
-			t.Fatalf("%s after Close: status %d, want 503", p, c.status)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fx.ts.URL+"/v1/tenants/"+tenantA+p, nil)
+		resp, err := fx.hc.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			cancel()
+			t.Fatalf("%s after Close: got status %d, want the connection dropped", p, resp.StatusCode)
 		}
-		select {
-		case <-c.done:
-		case <-time.After(time.Second):
-			t.Fatalf("%s after Close: response did not end", p)
+		if ctx.Err() != nil {
+			cancel()
+			t.Fatalf("%s after Close: request hung until timeout", p)
 		}
+		cancel()
 	}
 }

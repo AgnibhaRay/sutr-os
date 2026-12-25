@@ -134,8 +134,9 @@ func (s *stateLog) add(delta int, err error) {
 
 // drop removes a member that is down without counting it as a recovery: a
 // subscription closed during an outage must not log "live again". When the
-// last down member goes, the state is reset quietly so the next outage is
-// logged afresh (still rate limited by lastAt).
+// last down member goes, the state becomes up but nothing is logged and any
+// pending line is cancelled; a "down" line already logged stays standing
+// until up (a later subscription going live) or add reports the recovery.
 func (s *stateLog) drop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -143,11 +144,23 @@ func (s *stateLog) drop() {
 	if s.count > 0 {
 		return
 	}
-	s.down, s.logged, s.err = false, false, nil
+	s.down, s.err = false, nil
 	if s.timer != nil {
 		s.timer.Stop()
 		s.timer = nil
 	}
+}
+
+// up reports that a member is live. With no member down it logs a standing
+// "down" line's recovery (rate limited as usual); otherwise it does nothing.
+func (s *stateLog) up() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.count > 0 || (!s.down && !s.logged) {
+		return
+	}
+	s.down = false
+	s.flushLocked()
 }
 
 func (s *stateLog) flushLocked() {

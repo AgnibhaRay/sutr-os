@@ -552,8 +552,9 @@ func TestSubscribeAfterCloseAndSubCloseIdempotent(t *testing.T) {
 }
 
 // Review round 2: closing a subscription while Sider is still down is not a
-// recovery: drop must not log "up", now or when the quiet period ends, and
-// the next outage must be logged afresh.
+// recovery: drop must not log "up", now or when the quiet period ends. The
+// "down" line stays standing through the next outage; the real recovery is
+// logged once.
 func TestStateLogDropIsNotRecovery(t *testing.T) {
 	var mu sync.Mutex
 	var got []bool
@@ -570,14 +571,40 @@ func TestStateLogDropIsNotRecovery(t *testing.T) {
 		t.Fatalf("after drop: %v, want [down]", got)
 	}
 	mu.Unlock()
-	s.add(1, errors.New("refused")) // a new outage is reported again
+	s.add(1, errors.New("refused")) // still down: the standing line covers it
 	time.Sleep(150 * time.Millisecond)
 	s.add(-1, nil) // real resync: recovery
 	time.Sleep(150 * time.Millisecond)
 	s.stop()
 	mu.Lock()
 	defer mu.Unlock()
-	if want := []bool{true, true, false}; fmt.Sprint(got) != fmt.Sprint(want) {
+	if want := []bool{true, false}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("log sequence %v, want %v", got, want)
+	}
+}
+
+// Review round 3: after every down member was dropped during an outage, the
+// next subscription going live must still log the recovery once.
+func TestStateLogRecoveryAfterDrop(t *testing.T) {
+	var mu sync.Mutex
+	var got []bool
+	s := &stateLog{every: 50 * time.Millisecond, emit: func(down bool, _ int, _ error) {
+		mu.Lock()
+		got = append(got, down)
+		mu.Unlock()
+	}}
+	s.up() // nothing standing: no line
+	s.add(1, errors.New("refused"))
+	s.drop()
+	time.Sleep(100 * time.Millisecond)
+	s.up() // a new subscription went live
+	time.Sleep(100 * time.Millisecond)
+	s.up() // idempotent
+	time.Sleep(100 * time.Millisecond)
+	s.stop()
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []bool{true, false}; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("log sequence %v, want %v", got, want)
 	}
 }

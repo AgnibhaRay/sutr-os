@@ -84,7 +84,7 @@ Only the API subscribes.
 | Publish queue full (1024) | The hint is dropped and counted; the safety timer covers it. |
 | More than 1024 tenants watched in one API process | Tenants past the cap get a signal that is never live: their views poll Postgres and skip the cache, as without Sider. |
 | Unknown tenant id | The first build answers 404 as before; its subscription is released at once, not kept for the 60 s linger (also on the agent-session stream, unless the tenant already had a successful build). |
-| Shutdown | When HTTP shutdown starts, the API ends its shared feeds and subscriptions, so open SSE streams return instead of holding shutdown until its 10 s deadline; a stream request that arrives after that gets `503 server shutting down`. `Bus.Close` then flushes queued hints in pipelined batches (one round trip per batch) for at most about 500 ms. |
+| Shutdown | When HTTP shutdown starts, the API ends its shared feeds and subscriptions, so open SSE streams return instead of holding shutdown until its 10 s deadline; a stream request that arrives after that has its connection dropped without a response, so the browser's EventSource reconnects (a non-200 answer would make it give up for good). `Bus.Close` then flushes queued hints in pipelined batches (one round trip per batch) for at most about 500 ms. |
 
 Logging follows state, not traffic: one warning per kind (commands; in the API also
 subscriptions) when Sider becomes unreachable, one info line when it recovers, repeats at most
@@ -107,7 +107,10 @@ the index of the current one-minute window (Unix milliseconds divided by the win
 
 Rate limits:
 
-- run after `s.auth`, so an unauthenticated caller cannot use up a tenant's quota;
+- run after `s.auth`, so with API auth enabled (`SUTR_API_KEY`, `SUTR_AUTH_TOKENS` or
+  `SUTR_REQUIRE_AUTH`) an unauthenticated caller cannot use up a tenant's quota. With API auth off
+  every caller is anonymous: the `llm` limit then counts everyone (it still caps LLM spend, and
+  anyone could call those routes anyway);
 - for `/inbox`, apply only to verified callers (a valid `X-Hub-Signature-256` HMAC or Bearer
   token). When `/inbox` accepts unverified requests (no `SUTR_WEBHOOK_SECRET`, and auth off or
   `SUTR_ALLOW_UNSIGNED_WEBHOOKS=true`), those requests are neither counted nor limited;

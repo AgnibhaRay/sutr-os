@@ -504,9 +504,10 @@ func (s *Server) serveFeed(w http.ResponseWriter, r *http.Request, spec feedSpec
 	f, v, leave := s.live.join(spec)
 	if f == nil {
 		// Closed for shutdown. The old loop would hold Shutdown until its
-		// deadline (request contexts are not cancelled), so refuse instead.
-		writeErr(w, 503, "server shutting down")
-		return true
+		// deadline (request contexts are not cancelled), and a non-200 answer
+		// makes EventSource give up for good, so abort the connection: the
+		// browser sees a network error and reconnects (to the next instance).
+		abortStream()
 	}
 	defer leave()
 
@@ -515,12 +516,12 @@ func (s *Server) serveFeed(w http.ResponseWriter, r *http.Request, spec feedSpec
 	case <-r.Context().Done():
 		return true
 	case <-f.ctx.Done():
-		// Server closing before the first frame.
+		// Server closing before the first frame: abort so EventSource
+		// reconnects (see above).
 		select {
 		case <-f.first:
 		default:
-			writeErr(w, 503, "server shutting down")
-			return true
+			abortStream()
 		}
 	}
 	if err := f.firstErr; err != nil {
@@ -571,3 +572,7 @@ func (s *Server) streamSessionShared(w http.ResponseWriter, r *http.Request) boo
 	tenant := changes.TenantKey(r.PathValue("tenant"))
 	return s.serveFeed(w, r, s.live.sessionFeedSpec(tenant, r.PathValue("id")), "unknown agent session", "failed to open agent event stream")
 }
+
+// abortStream ends the request by dropping the connection without a
+// response. net/http recovers http.ErrAbortHandler silently.
+func abortStream() { panic(http.ErrAbortHandler) }

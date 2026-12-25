@@ -46,6 +46,14 @@ func (k *breaker) begin() (ok, probe bool) {
 	return true, true
 }
 
+// tripped reports whether a failure has not yet been followed by a success,
+// whether or not the backoff has passed.
+func (k *breaker) tripped() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.backoff > 0
+}
+
 func (k *breaker) success() {
 	k.mu.Lock()
 	k.backoff, k.probing = 0, false

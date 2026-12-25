@@ -222,36 +222,49 @@ func TestLiveCheckedBuilders_MatchOldBuildersOnPostgres(t *testing.T) {
 	ctx := context.Background()
 	srv := NewServer(Options{Store: st})
 
-	oldLive, err := srv.buildLiveOrchestrationSnapshot(ctx, seededTenant)
-	if err != nil {
-		t.Fatal(err)
+	// Other packages' tests may write to the seeded tenant concurrently, so a
+	// pair of builds may straddle a commit: retry until one pair matches.
+	sameEventually := func(what string, pair func() (string, string, bool, error)) {
+		t.Helper()
+		for i := 0; i < 20; i++ {
+			a, b, complete, err := pair()
+			if err != nil || !complete {
+				t.Fatalf("%s: complete=%v err=%v", what, complete, err)
+			}
+			if a == b {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("%s differs between old and new builder", what)
 	}
-	newLive, complete, err := srv.buildLiveSnapshotChecked(ctx, seededTenant)
-	if err != nil || !complete {
-		t.Fatalf("checked live: complete=%v err=%v", complete, err)
-	}
-	if liveSnapshotHash(oldLive) != liveSnapshotHash(newLive) {
-		t.Fatal("live snapshot differs between old and new builder")
-	}
-	oldFleet, err := srv.buildFleetSnapshot(ctx, seededTenant)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newFleet, complete, err := srv.buildFleetSnapshotChecked(ctx, seededTenant)
-	if err != nil || !complete || fleetSnapshotHash(oldFleet) != fleetSnapshotHash(newFleet) {
-		t.Fatalf("fleet differs: complete=%v err=%v", complete, err)
-	}
+	sameEventually("live snapshot", func() (string, string, bool, error) {
+		oldLive, err := srv.buildLiveOrchestrationSnapshot(ctx, seededTenant)
+		if err != nil {
+			return "", "", false, err
+		}
+		newLive, complete, err := srv.buildLiveSnapshotChecked(ctx, seededTenant)
+		return liveSnapshotHash(oldLive), liveSnapshotHash(newLive), complete, err
+	})
+	sameEventually("fleet snapshot", func() (string, string, bool, error) {
+		oldFleet, err := srv.buildFleetSnapshot(ctx, seededTenant)
+		if err != nil {
+			return "", "", false, err
+		}
+		newFleet, complete, err := srv.buildFleetSnapshotChecked(ctx, seededTenant)
+		return fleetSnapshotHash(oldFleet), fleetSnapshotHash(newFleet), complete, err
+	})
 	sessions, _ := st.ListAgentSessions(ctx, seededTenant, 1)
 	if len(sessions) > 0 {
 		wf := sessions[0].WorkflowID
-		oldB, err := srv.buildSessionBundle(ctx, seededTenant, wf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		part, complete, err := srv.buildSessionPGChecked(ctx, seededTenant, wf)
-		if err != nil || !complete || sessionBundleHash(oldB) != sessionBundleHash(part.bundle(nil)) {
-			t.Fatalf("session differs: complete=%v err=%v", complete, err)
-		}
+		sameEventually("session bundle", func() (string, string, bool, error) {
+			oldB, err := srv.buildSessionBundle(ctx, seededTenant, wf)
+			if err != nil {
+				return "", "", false, err
+			}
+			part, complete, err := srv.buildSessionPGChecked(ctx, seededTenant, wf)
+			return sessionBundleHash(oldB), sessionBundleHash(part.bundle(nil)), complete, err
+		})
 	}
 	if _, _, err := srv.buildSessionPGChecked(ctx, seededTenant, "agent:does-not-exist"); err != ledger.ErrNotFound {
 		t.Fatalf("missing session: %v", err)

@@ -2,22 +2,33 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/AryaMajumder38/sutr-os/internal/changes"
+	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 )
 
 // Read cache for /live-snapshot and /dashboard (Sider-backed path only).
 //
 // Per tenant, in process memory only (snapshots hold PII and never go into
-// Sider). An entry is served only while the tenant's change signal is live,
-// its gen equals the signal's current gen, and it is younger than cacheTTL.
-// The gen is read BEFORE the Postgres reads that fill the entry, so a change
-// committed during the build bumps gen and the (possibly stale) entry is
-// never served. Payloads are identical for every role today; if a read ever
-// becomes role-dependent, the key MUST include the role.
+// Sider). The cache path runs only while the tenant's change signal is live
+// (subscription up and local bus healthy); otherwise both endpoints run
+// their old handler unchanged. An entry is served only when its gen equals
+// the signal's current gen and it is younger than cacheTTL, and it is stored
+// only from a build that started while live. The gen is read BEFORE the
+// Postgres reads that fill the entry, so a change whose gen bump lands
+// during the build makes the (possibly stale) entry unservable.
+//
+// The API's own commits bump gen synchronously before the handler returns
+// (Server.WrapChangeSink), so a read after the API's own write never gets a
+// pre-write entry. A write by another process (the worker) is seen once its
+// hint arrives, or at the latest after cacheTTL.
+//
+// Payloads are identical for every role today; if a read ever becomes
+// role-dependent, the key MUST include the role.
 
 const defaultCacheMaxTenants = 4096
 
@@ -82,41 +93,66 @@ func (c *readCache) size() int {
 }
 
 // cachedLive returns the tenant's live snapshot from the cache when it is
-// provably current, else builds it (shared per tenant+gen).
-func (lv *liveState) cachedLive(ctx context.Context, tenant string) (LiveOrchestrationSnapshot, error) {
+// provably current, else builds it (shared per tenant+gen). live is false
+// when the signal is not live: the caller then runs the old handler.
+func (lv *liveState) cachedLive(ctx context.Context, tenant string) (snap LiveOrchestrationSnapshot, live bool, err error) {
 	tenant = changes.TenantKey(tenant)
 	// The request holds a signal ref; the hub linger keeps the tenant
-	// subscribed between requests.
+	// subscribed between requests, so it can become live.
 	sig, release := lv.hub.acquire(tenant)
 	defer release()
-	if sig.live() {
-		if e, ok := lv.cache.get(tenant); ok && e.gen == sig.gen() && time.Since(e.at) < lv.cfg.cacheTTL {
-			return e.snap, nil
-		}
+	// live before gen: see buildLiveShared.
+	if !sig.live() {
+		return LiveOrchestrationSnapshot{}, false, nil
 	}
-	snap, _, err := lv.buildLiveShared(ctx, tenant)
-	return snap, err
+	if e, hit := lv.cache.get(tenant); hit && e.gen == sig.gen() && time.Since(e.at) < lv.cfg.cacheTTL {
+		return e.snap, true, nil
+	}
+	snap, _, err = lv.buildLiveShared(ctx, tenant)
+	return snap, true, err
 }
 
-// liveSnapshotCached serves /live-snapshot from the read cache. It reports
-// false on any cache-path error so the caller runs the old code path.
-func (s *Server) liveSnapshotCached(w http.ResponseWriter, r *http.Request) bool {
-	snap, err := s.live.cachedLive(r.Context(), r.PathValue("tenant"))
+// serveCached runs the cache path for /live-snapshot and /dashboard. It
+// reports false when the signal is not live or on a cache-path error other
+// than an unknown tenant, so the caller runs the old code path. An unknown
+// tenant gets the old path's 404 directly instead of querying again.
+func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, write func(LiveOrchestrationSnapshot)) bool {
+	snap, live, err := s.live.cachedLive(r.Context(), r.PathValue("tenant"))
+	if !live {
+		return false
+	}
+	if errors.Is(err, ledger.ErrNotFound) {
+		writeErr(w, 404, "unknown tenant")
+		return true
+	}
 	if err != nil {
 		return false
 	}
-	snap.ServerTime = time.Now().UTC()
-	writeJSON(w, 200, snap)
+	write(snap)
 	return true
+}
+
+// liveSnapshotCached serves /live-snapshot from the read cache.
+func (s *Server) liveSnapshotCached(w http.ResponseWriter, r *http.Request) bool {
+	return s.serveCached(w, r, func(snap LiveOrchestrationSnapshot) {
+		snap.ServerTime = time.Now().UTC()
+		writeJSON(w, 200, snap)
+	})
 }
 
 // dashboardCached serves /dashboard (same JSON as Store.Dashboard) from the
-// read cache. It reports false on any cache-path error.
+// read cache.
 func (s *Server) dashboardCached(w http.ResponseWriter, r *http.Request) bool {
-	snap, err := s.live.cachedLive(r.Context(), r.PathValue("tenant"))
-	if err != nil {
-		return false
+	return s.serveCached(w, r, func(snap LiveOrchestrationSnapshot) {
+		writeJSON(w, 200, snap.Dashboard)
+	})
+}
+
+// oldPathNotFound tells the hub that the old handler found no such tenant,
+// so a signal that never built is dropped without linger. Nil-safe (Sider
+// off: no-op).
+func (lv *liveState) oldPathNotFound(tenant string) {
+	if lv != nil {
+		lv.hub.notFound(tenant)
 	}
-	writeJSON(w, 200, snap.Dashboard)
-	return true
 }

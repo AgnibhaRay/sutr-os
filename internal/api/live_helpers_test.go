@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,6 +55,8 @@ func (s *fakeSub) send(ev sider.Event) {
 }
 
 type fakeSource struct {
+	unhealthy atomic.Bool // Healthy() reports !unhealthy
+
 	mu     sync.Mutex
 	resync bool  // send EventResync right after subscribing
 	err    error // SubscribeTenant error
@@ -79,6 +82,8 @@ func (f *fakeSource) SubscribeTenant(ctx context.Context, tenant string) (change
 	f.subs[tenant] = append(f.subs[tenant], s)
 	return s, nil
 }
+
+func (f *fakeSource) Healthy() bool { return !f.unhealthy.Load() }
 
 func (f *fakeSource) emit(tenant string, ev sider.Event) {
 	f.mu.Lock()

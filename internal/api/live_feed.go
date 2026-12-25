@@ -25,7 +25,10 @@ import (
 // instead of one builder and ticker per client. A feed rebuilds when a change
 // hint for its tenant arrives (debounced), on a safety timer while hints flow,
 // and at the old poll interval while they do not (Sider down, not yet
-// subscribed). It only sends a frame when the payload hash changed.
+// subscribed, or the local bus unhealthy). It only sends a frame when the
+// payload hash changed. The safety interval also bounds the lag when only
+// another process's hints are lost (for example the worker's), which this
+// process cannot detect.
 //
 // Payloads do not depend on the caller's role or principal today (no GET
 // handler reads them), so sharing per tenant is safe. If a read ever becomes
@@ -60,7 +63,7 @@ func defaultLiveConfig() liveConfig {
 		pollFleet:    1500 * time.Millisecond,
 		pollSession:  1 * time.Second,
 		sessionQuery: 1 * time.Second,
-		safety:       15 * time.Second,
+		safety:       5 * time.Second,
 		debounce:     50 * time.Millisecond,
 		minGap:       250 * time.Millisecond,
 		heartbeat:    15 * time.Second,
@@ -260,6 +263,12 @@ func (f *feed) run() {
 
 	res := f.doBuild(true)
 	if res.err != nil {
+		// An unknown tenant must not keep its subscription for the linger.
+		// Session feeds are skipped: their ErrNotFound means an unknown
+		// session, not an unknown tenant.
+		if errors.Is(res.err, ledger.ErrNotFound) && f.spec.key.kind != feedKindSession {
+			f.lv.hub.notFound(f.spec.key.tenant)
+		}
 		// Unregister first so a new viewer starts a fresh feed instead of
 		// inheriting this error; viewers already waiting get it.
 		f.lv.mu.Lock()
@@ -271,6 +280,7 @@ func (f *feed) run() {
 		f.lv.mu.Unlock()
 		return
 	}
+	f.lv.hub.buildOK(f.sig)
 	f.publish(res)
 	close(f.first)
 
@@ -433,10 +443,14 @@ func (lv *liveState) sessionFeedSpec(tenant, wfID string) feedSpec {
 
 // buildLiveShared builds the live snapshot once per (tenant, gen) across the
 // live feed and read-cache requests, and stores complete results in the
-// cache under the gen read BEFORE the Postgres reads.
+// cache under the gen read BEFORE the Postgres reads, but only when the
+// signal was live at that point (an entry built while hints may be missed
+// is never stored). live is read before gen: going live bumps gen first, so
+// a live==true reading always pairs with the post-resync gen.
 func (lv *liveState) buildLiveShared(ctx context.Context, tenant string) (LiveOrchestrationSnapshot, bool, error) {
 	sig, release := lv.hub.acquire(tenant)
 	defer release()
+	live := sig.live()
 	g := sig.gen()
 	type built struct {
 		snap     LiveOrchestrationSnapshot
@@ -456,14 +470,18 @@ func (lv *liveState) buildLiveShared(ctx context.Context, tenant string) (LiveOr
 		if err != nil {
 			return nil, err
 		}
-		if complete {
+		if complete && live {
 			lv.cache.store(tenant, g, snap)
 		}
 		return built{snap: snap, complete: complete}, nil
 	})
 	if err != nil {
+		if errors.Is(err, ledger.ErrNotFound) {
+			lv.hub.notFound(tenant)
+		}
 		return LiveOrchestrationSnapshot{}, false, err
 	}
+	lv.hub.buildOK(sig)
 	b := v.(built)
 	return b.snap, b.complete, nil
 }

@@ -86,7 +86,7 @@ func TestLiveSiderOn_NewServerWiresBus(t *testing.T) {
 func TestLiveDefaults_MatchOldIntervals(t *testing.T) {
 	c := defaultLiveConfig()
 	if c.pollLive != 1200*time.Millisecond || c.pollFleet != 1500*time.Millisecond || c.pollSession != time.Second ||
-		c.heartbeat != 15*time.Second || c.safety != 15*time.Second || c.debounce != 50*time.Millisecond ||
+		c.heartbeat != 15*time.Second || c.safety != 5*time.Second || c.debounce != 50*time.Millisecond ||
 		c.minGap != 250*time.Millisecond || c.cacheTTL != 2*time.Second || c.sessionQuery != time.Second {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}
@@ -445,21 +445,12 @@ func TestReadCache_ServesOnlyLiveCurrentComplete(t *testing.T) {
 	cfg := testLiveConfig()
 	cfg.cacheTTL = 300 * time.Millisecond
 	fx := newLiveFixture(t, Options{}, src, cfg)
-	get := func(path string) (int, []byte) {
-		resp, err := fx.hc.Get(fx.ts.URL + "/v1/tenants/" + tenantA + path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, b
-	}
-	code, b := get("/live-snapshot")
+	get := func(path string) (int, []byte) { return fx.get(t, tenantA, path) }
+	fx.goLive(t, tenantA)
+	code, b := get("/live-snapshot") // first build under the live gen
 	if code != 200 || !strings.Contains(string(b), marker(tenantA, 0)) {
 		t.Fatalf("%d %s", code, b)
 	}
-	fx.waitLive(t, tenantA, true)
-	get("/live-snapshot") // first build under the live gen
 	n := fx.data.builds(tenantA)
 	for i := 0; i < 5; i++ {
 		get("/live-snapshot")
@@ -501,19 +492,19 @@ func TestReadCache_ServesOnlyLiveCurrentComplete(t *testing.T) {
 	}
 }
 
-func TestReadCache_NotLiveAlwaysBuilds(t *testing.T) {
+// Not live (Sider down): the old handler runs, the cache path builds nothing.
+func TestReadCache_NotLiveUsesOldPath(t *testing.T) {
 	src := newFakeSource(false)
 	src.err = errors.New("down")
 	fx := newLiveFixture(t, Options{}, src, testLiveConfig())
 	for i := 0; i < 3; i++ {
-		resp, err := fx.hc.Get(fx.ts.URL + "/v1/tenants/" + tenantA + "/dashboard")
-		if err != nil {
-			t.Fatal(err)
+		// Old path with no Store answers 404 "unknown tenant".
+		if code, b := fx.get(t, tenantA, "/live-snapshot"); code != 404 || !strings.Contains(string(b), "unknown tenant") {
+			t.Fatalf("%d %s", code, b)
 		}
-		resp.Body.Close()
 	}
-	if n := fx.data.builds(tenantA); n != 3 {
-		t.Fatalf("builds=%d, want 3 (no cache while not live)", n)
+	if n := fx.data.builds(tenantA); n != 0 {
+		t.Fatalf("builds=%d, want 0 (old path while not live)", n)
 	}
 }
 
@@ -521,9 +512,8 @@ func TestReadCache_ChangeDuringBuildIsNeverServed(t *testing.T) {
 	src := newFakeSource(true)
 	fx := newLiveFixture(t, Options{}, src, testLiveConfig())
 	// Subscribe and go live first.
-	resp, _ := fx.hc.Get(fx.ts.URL + "/v1/tenants/" + tenantA + "/live-snapshot")
-	resp.Body.Close()
-	fx.waitLive(t, tenantA, true)
+	fx.goLive(t, tenantA)
+	fx.get(t, tenantA, "/live-snapshot")
 	// Make sure no current entry exists, so the next request must build.
 	src.change(tenantA)
 	waitFor(t, time.Second, "gen past cached entry", func() bool {
@@ -581,6 +571,7 @@ func TestReadCache_ChangeDuringBuildIsNeverServed(t *testing.T) {
 func TestReadCache_ErrorFallsBackToOldPath(t *testing.T) {
 	src := newFakeSource(true)
 	fx := newLiveFixture(t, Options{}, src, testLiveConfig())
+	fx.goLive(t, tenantA)
 	fx.data.errs[tenantA] = errors.New("boom")
 	resp, err := fx.hc.Get(fx.ts.URL + "/v1/tenants/" + tenantA + "/live-snapshot")
 	if err != nil {
@@ -595,9 +586,9 @@ func TestReadCache_ErrorFallsBackToOldPath(t *testing.T) {
 }
 
 func TestReadCache_SingleflightConcurrentRequests(t *testing.T) {
-	src := newFakeSource(false)
-	src.err = errors.New("down") // not live: every request builds, but concurrent ones share
+	src := newFakeSource(true)
 	fx := newLiveFixture(t, Options{}, src, testLiveConfig())
+	fx.goLive(t, tenantA) // no cache entry yet: concurrent requests share one build
 	block, started := make(chan struct{}), make(chan struct{})
 	fx.data.block, fx.data.started = block, started
 	var wg sync.WaitGroup
@@ -748,9 +739,11 @@ func TestHub_GenCountsEveryEvent(t *testing.T) {
 	waitFor(t, time.Second, "subscribed", func() bool { return src.subscribeCalls(tenantA) == 1 })
 	var mu sync.Mutex
 	var got []bool
+	gens := []uint64{sig.gen()}
 	cancel := sig.listen(func(c changes.Change, resync bool) {
 		mu.Lock()
 		got = append(got, resync)
+		gens = append(gens, sig.gen())
 		mu.Unlock()
 	})
 	defer cancel()
@@ -759,11 +752,16 @@ func TestHub_GenCountsEveryEvent(t *testing.T) {
 	src.change(tenantA)
 	src.emit(tenantA, sider.Event{Kind: sider.EventDown})
 	waitFor(t, time.Second, "3 events", func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 3 })
-	if sig.gen() != 3 || sig.live() {
-		t.Fatalf("gen=%d live=%v", sig.gen(), sig.live())
+	if sig.live() {
+		t.Fatal("live after down")
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	for i := 1; i < len(gens); i++ {
+		if gens[i] <= gens[i-1] {
+			t.Fatalf("gen did not increase on every event: %v", gens)
+		}
+	}
 	if !got[0] || got[1] || !got[2] {
 		t.Fatalf("resync flags %v", got)
 	}

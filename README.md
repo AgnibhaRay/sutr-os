@@ -61,6 +61,11 @@ docker compose --profile full up --build -d
 
 # Or full animated demo with black-box Hinglish simulator:
 # docker compose --profile demo up --build
+
+# Optional: add Sider v2.2 so live views are pushed on each commit instead of polled
+# (opt-in profile; api/worker start and work the same without it, see docs/SIDER.md):
+# export SIDER_AUTH_TOKEN=$(openssl rand -hex 32) SUTR_SIDER_ADDR=sider:4000
+# docker compose --profile full --profile sider up --build -d
 ```
 
 ### Option B — Local Go + Node + Docker Postgres/Temporal (with live chaos crash demo)
@@ -132,6 +137,18 @@ Then open:
           • tenant_id + Policy JSONB on every factory
 ```
 
+**Live views and the optional Sider bus.** The SSE streams (`/live-stream`, `/agent-stream`,
+`/agent-sessions/{id}/stream`), `/live-snapshot` and `/dashboard` read Postgres. Without Sider each
+open stream polls on its own timer (1–1.5 s). With `SUTR_SIDER_ADDR` set, the ledger store
+publishes an id-only change hint (`sutr:changed:<tenant>`) after each commit; each API process
+keeps one shared feed per tenant (and per agent session) that rebuilds only when a hint arrives or
+a 15 s safety timer fires, and a short-lived per-tenant read cache serves `/live-snapshot` and
+`/dashboard`. Sider also holds
+fixed-window per-tenant rate counters for `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`
+and `/inbox`. Postgres and Temporal stay the source of truth: no snapshot or PII goes into Sider,
+nothing about money, stock, approvals or budgets depends on it, and if it is down or slow every path
+falls back to the pre-Sider polling. Details: [docs/SIDER.md](./docs/SIDER.md).
+
 ### Core Engineering Guarantees
 
 | Problem | How `sutr-os` solves it |
@@ -188,6 +205,14 @@ export SUTR_REQUIRE_AUTH="true"                        # Fail-closed startup gua
 export SUTR_WEBHOOK_SECRET="your-wa-hmac-secret"       # Enforces X-Hub-Signature-256 on POST /inbox
 export DATABASE_URL="postgres://sutr_app:sutr_app@127.0.0.1:5433/sutr?sslmode=disable" # Non-superuser NOBYPASSRLS role
 export LLM_ACTIVITIES_PER_SECOND="10"                   # Server-side rate cap on sutr-llm queue
+
+# Optional Sider v2.2 bus (docs/SIDER.md). Empty address = not used, behaviour unchanged.
+export SUTR_SIDER_ADDR="127.0.0.1:4000"                # api + worker; host:port of the Sider RESP listener
+export SUTR_SIDER_TOKEN="your-sider-token"             # required unless the address is loopback (never logged)
+export SUTR_SIDER_TLS="false"                          # dial Sider over TLS
+export SUTR_SIDER_TIMEOUT_MS="250"                     # per-command deadline; Sider trouble never fails a request
+export SUTR_RATE_LLM_PER_MIN="0"                       # api: per-tenant /ask, /manage, /agents/run, /agents/manager/goal per minute (0 = off; needs Sider; fails open)
+export SUTR_RATE_INBOX_PER_MIN="0"                     # api: per-tenant /inbox per minute (0 = off; needs Sider; fails open)
 ```
 
 ---
@@ -200,6 +225,8 @@ cmd/
   worker/       Dual autoscaled Temporal workers (sutr-fleet + rate-limited sutr-llm) + schedules
   sim/          Black-box Hinglish karigar & buyer simulator
 internal/
+  changes/      Id-only change hints (tenant + session ids) published after ledger commits
+  sider/        Optional fail-soft Sider v2.2 client: change pub/sub + rate counters (never the source of truth)
   domain/       Pure Go policy (+ AutonomyConfig + DailyAutoSpendLimitPaise), pricing, karigar ranking, reconciliation
   policy/       Deterministic 4-tier Policy Decision Point, CaMeL taint enforcer, per-goal loop detector & circuit breakers
   tools/        Governed Read+Write Tool Registry (CAS split/reassign, PO, WhatsApp, delegation) & 5 AgentSpecs
@@ -222,6 +249,7 @@ migrations/
   004_ddq_hardening.sql      TRANSFER_OUT balance conservation, CaMeL taint columns, TRUNCATE/PAID immutability triggers, sutr_app NOBYPASSRLS + FORCE RLS
 DDQ_REPORT.md        Independent due-diligence report (audited at 827a8f7; findings #1–#12, #14 remediated with regression tests)
 VERIFICATION.md      Independent 9-part verification & performance audit protocol
+docs/SIDER.md        What the optional Sider bus is (and is not) used for, failure behaviour, keys, limits
 LICENSE              MIT License
 CLAUDE.md / AGENTS.md  Auto-discovered audit instructions for Claude Code & coding agents
 ```
@@ -232,6 +260,7 @@ Want to stress-test this repo independently (or have Claude Code / another codin
 
 ```bash
 make up          # Start Postgres (:5433) and Temporal (:7233, UI :8233)
+                 # Optional Sider (:4000): SIDER_AUTH_TOKEN=... docker compose --profile sider up -d sider
 make test        # Unit, Temporal time-skipping workflow, and Postgres concurrency tests
 make demo        # Full live end-to-end demo with chaos crash recovery
 make reset       # Wipe database and re-seed fresh demo factory

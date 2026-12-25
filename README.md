@@ -270,6 +270,6 @@ make up          # Start Postgres (:5433) and Temporal (:7233, UI :8233)
                  #   then run bin/api and bin/worker with SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN"
 make test        # Unit, Temporal time-skipping workflow, and Postgres concurrency tests
 make demo        # Full live end-to-end demo with chaos crash recovery
-make reset       # Wipe database and re-seed fresh demo factory
-make down        # Stop Docker containers
+make reset       # Wipe database (and Sider volume) and re-seed fresh demo factory
+make down        # Stop Docker containers of every profile (demo, full, sider)
 ```

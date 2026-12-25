@@ -16,7 +16,7 @@ Check whether ports `8080` and `3000` are already serving healthy responses (`cu
 **Option A — Zero local installs (Docker only — boots Postgres 17, Temporal, Go API, Go Worker, and Next.js `:3000` UI):**
 ```bash
 # Clean start (or omit `down -v` if preserving state)
-docker compose --profile demo down -v
+docker compose --profile demo --profile full --profile sider down -v  # every profile: down skips inactive ones
 docker compose --profile full up --build -d
 ```
 

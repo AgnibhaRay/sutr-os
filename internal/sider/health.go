@@ -98,6 +98,7 @@ type stateLog struct {
 	emit    func(down bool, n int, err error)
 	count   int   // members: number of members down (state = count > 0)
 	live    int   // members: number of members live
+	peak    int   // members: most members down since the last line (reported count)
 	down    bool  // current state
 	err     error // latest error while down
 	logged  bool  // last state logged (initially up)
@@ -132,6 +133,7 @@ func (s *stateLog) members(dDown, dLive int, err error) {
 	defer s.mu.Unlock()
 	s.count = max(0, s.count+dDown)
 	s.live = max(0, s.live+dLive)
+	s.peak = max(s.peak, s.count)
 	if dDown > 0 && err != nil {
 		s.err = err
 	}
@@ -153,7 +155,14 @@ func (s *stateLog) flushLocked() {
 	wait := s.every - time.Since(s.lastAt)
 	if s.lastAt.IsZero() || wait <= 0 {
 		s.logged, s.lastAt = s.down, time.Now()
-		s.emit(s.down, s.count, s.err)
+		n := s.count
+		if s.down {
+			// A held "down" line reports how many went down, even if some
+			// closed before it was flushed (count alone could read 0).
+			n = max(n, s.peak)
+		}
+		s.peak = s.count
+		s.emit(s.down, n, s.err)
 		return
 	}
 	if s.timer == nil {

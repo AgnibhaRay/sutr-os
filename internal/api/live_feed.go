@@ -289,6 +289,10 @@ func (f *feed) run() {
 	cfg := f.lv.cfg
 	lastBuild := time.Now()
 	lastFull := lastBuild
+	// retry: the last full build failed or was incomplete. The next one then
+	// comes at the old poll interval even while live, as the old per-client
+	// loop retried at its next tick; the hint that woke it is already used.
+	retry := !res.complete
 	var lightC <-chan time.Time
 	if f.spec.light > 0 {
 		lt := time.NewTicker(f.spec.light)
@@ -298,7 +302,7 @@ func (f *feed) run() {
 	for {
 		live := f.sig.live()
 		interval := cfg.safety
-		if !live {
+		if !live || retry {
 			interval = f.spec.poll
 		}
 		timer := time.NewTimer(max(0, time.Until(lastFull.Add(interval))))
@@ -335,9 +339,10 @@ func (f *feed) run() {
 		lastBuild = time.Now()
 		if full {
 			lastFull = lastBuild
+			retry = res.err != nil || !res.complete
 		}
 		if res.err != nil {
-			continue // as today: a failed rebuild is skipped
+			continue // as today: a failed rebuild is skipped (retried at the poll interval)
 		}
 		f.publish(res)
 	}

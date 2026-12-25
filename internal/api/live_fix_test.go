@@ -456,3 +456,25 @@ func TestLive_StreamAfterCloseAbortsConnection(t *testing.T) {
 		cancel()
 	}
 }
+
+// Review round 5: while live, a woken rebuild that fails must be retried at
+// the old poll interval, not only at the safety timer (here 1 h).
+func TestLive_FailedWokenBuildRetriesAtPollInterval(t *testing.T) {
+	src := newFakeSource(true)
+	fx := newLiveFixture(t, Options{}, src, testLiveConfig())
+	c := openSSE(t, fx.hc, liveURL(fx, tenantA), nil)
+	defer c.close()
+	c.next(t, 2*time.Second)
+	fx.waitLive(t, tenantA, true)
+
+	fx.data.mu.Lock()
+	fx.data.errs[tenantA] = errors.New("transient")
+	fx.data.mu.Unlock()
+	fx.data.bump(tenantA)
+	src.change(tenantA) // the woken build fails; the hint is used up
+	waitFor(t, time.Second, "failed build", func() bool { return fx.data.builds(tenantA) >= 2 })
+	fx.data.mu.Lock()
+	delete(fx.data.errs, tenantA)
+	fx.data.mu.Unlock()
+	c.waitFrameContaining(t, marker(tenantA, 1), 3*time.Second) // poll is 1.2 s
+}

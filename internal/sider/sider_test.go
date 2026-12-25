@@ -595,3 +595,38 @@ func TestStateLogSubscriptionMembers(t *testing.T) {
 		})
 	}
 }
+
+// Review round 5: a held "down" line flushed after its subscription closed
+// must not report subscriptions_down=0.
+func TestStateLogHeldDownLineKeepsCount(t *testing.T) {
+	type line struct {
+		down bool
+		n    int
+	}
+	var mu sync.Mutex
+	var got []line
+	s := &stateLog{every: 50 * time.Millisecond, emit: func(down bool, n int, _ error) {
+		mu.Lock()
+		got = append(got, line{down, n})
+		mu.Unlock()
+	}}
+	err := errors.New("refused")
+	s.members(0, 1, nil)  // A live
+	s.members(1, -1, err) // A down: logged at once
+	s.members(-1, 1, nil) // A resyncs: "up" held, then logged
+	time.Sleep(80 * time.Millisecond)
+	s.members(1, -1, err) // A down again inside the quiet period: held
+	s.members(-1, 0, nil) // A closed while still down
+	time.Sleep(120 * time.Millisecond)
+	s.stop()
+	mu.Lock()
+	defer mu.Unlock()
+	for _, l := range got {
+		if l.down && l.n < 1 {
+			t.Fatalf("down line with count %d: %v", l.n, got)
+		}
+	}
+	if len(got) != 3 || !got[2].down {
+		t.Fatalf("lines %v, want down, up, down", got)
+	}
+}

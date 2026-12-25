@@ -87,20 +87,30 @@ func main() {
 	h := harness.NewEngine(store, runner)
 	mgr := manager.New(store, h, &manager.TemporalDispatcher{Client: c, TaskQueue: cfg.TaskQueue}, runner)
 
+	apiServer := api.NewServer(api.Options{
+		Store:                 store,
+		Temporal:              c,
+		TaskQueue:             cfg.TaskQueue,
+		Harness:               h,
+		Manager:               mgr,
+		APIKey:                cfg.APIKey,
+		AuthTokens:            api.ParseAuthTokens(cfg.AuthTokens),
+		RequireAuth:           cfg.RequireAuth,
+		AllowUnsignedWebhooks: cfg.AllowUnsignedWebhooks,
+		WebhookSecret:         cfg.WebhookSecret,
+		// nil Bus => old polling handlers and no rate limits. Rate limits
+		// need the Bus (shared counters) and fail open when Sider is down.
+		Bus:             bus,
+		RateLLMPerMin:   cfg.RateLLMPerMin,
+		RateInboxPerMin: cfg.RateInboxPerMin,
+	})
+	// Runs before bus.Close (defers are LIFO): stops feeds and hub
+	// subscriptions, then the bus flushes queued hints.
+	defer apiServer.Close()
+
 	srv := &http.Server{
-		Addr: cfg.HTTPAddr,
-		Handler: api.NewServer(api.Options{
-			Store:                 store,
-			Temporal:              c,
-			TaskQueue:             cfg.TaskQueue,
-			Harness:               h,
-			Manager:               mgr,
-			APIKey:                cfg.APIKey,
-			AuthTokens:            api.ParseAuthTokens(cfg.AuthTokens),
-			RequireAuth:           cfg.RequireAuth,
-			AllowUnsignedWebhooks: cfg.AllowUnsignedWebhooks,
-			WebhookSecret:         cfg.WebhookSecret,
-		}).Routes(),
+		Addr:              cfg.HTTPAddr,
+		Handler:           apiServer.Routes(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      70 * time.Second,

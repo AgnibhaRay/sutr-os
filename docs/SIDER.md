@@ -191,6 +191,10 @@ because written data is already in the operating system's page cache.
   stays inside the container for the `/ready` healthcheck.
 - Traffic is plain TCP unless `SUTR_SIDER_TLS=true` (system roots, server name = host). Across
   machines, use TLS or a private network.
+- `SUTR_SIDER_TIMEOUT_MS` covers a whole command, and the first one on a new connection also has
+  to connect and authenticate (three round trips, more with TLS). The default of 250 ms suits a
+  Sider on the same host or network. On a link slower than about 80 ms per round trip raise it,
+  or commands keep timing out and the stack stays on polling.
 - api and worker have no `depends_on` on `sider`: they start, and keep working, without it.
 
 ```bash

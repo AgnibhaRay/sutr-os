@@ -10,6 +10,7 @@
 package sidertest
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -21,6 +22,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/AgnibhaRay/sider/v2/client"
 )
 
 // Server is a running (or stopped) Sider process on a fixed loopback port.
@@ -34,6 +37,7 @@ type Server struct {
 	tokFile string
 	mu      sync.Mutex
 	cmd     *exec.Cmd
+	exited  chan struct{} // closed when cmd has exited and been waited for
 }
 
 // Bin returns the Sider binary path ("" when none is available) and whether
@@ -71,23 +75,36 @@ func Start(t testing.TB) *Server {
 		}
 		t.Skip(msg)
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("sidertest: free port: %v", err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
 	raw := make([]byte, 24)
 	_, _ = rand.Read(raw)
 	dir := t.TempDir()
-	s := &Server{Addr: addr, Token: hex.EncodeToString(raw), t: t, bin: bin, dir: dir,
+	s := &Server{Token: hex.EncodeToString(raw), t: t, bin: bin, dir: dir,
 		tokFile: filepath.Join(dir, "token")}
 	if err := os.WriteFile(s.tokFile, []byte(s.Token), 0o600); err != nil {
 		t.Fatalf("sidertest: token file: %v", err)
 	}
-	s.Restart()
 	t.Cleanup(s.Stop)
-	return s
+	// The port is free when picked but not reserved, so another test process
+	// can take it before Sider binds it. Try again on a new one.
+	for range 5 {
+		if s.Addr, err = freeAddr(); err != nil {
+			t.Fatalf("sidertest: free port: %v", err)
+		}
+		if err = s.launch(10 * time.Second); err == nil {
+			return s
+		}
+	}
+	t.Fatalf("sidertest: %v", err)
+	return nil
+}
+
+func freeAddr() (string, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	defer l.Close()
+	return l.Addr().String(), nil
 }
 
 // Stop kills the server (SIGKILL: no graceful shutdown) and waits for it.
@@ -95,21 +112,34 @@ func Start(t testing.TB) *Server {
 func (s *Server) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.stopLocked()
+}
+
+func (s *Server) stopLocked() {
 	if s.cmd == nil {
 		return
 	}
 	_ = s.cmd.Process.Kill()
-	_ = s.cmd.Wait()
+	<-s.exited
 	s.cmd = nil
 }
 
 // Restart starts the server again on the same address and data directory
-// (stopping it first if running) and waits until it accepts connections.
+// (stopping it first if running) and waits until it accepts commands.
 func (s *Server) Restart() {
 	s.t.Helper()
-	s.Stop()
+	if err := s.launch(10 * time.Second); err != nil {
+		s.t.Fatalf("sidertest: %v", err)
+	}
+}
+
+// launch starts Sider on s.Addr and waits until this very process answers a
+// PING with this server's token: something else listening on the port is not
+// enough. On error nothing is left running.
+func (s *Server) launch(wait time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.stopLocked()
 	cmd := exec.Command(s.bin,
 		"--port", s.Addr, "--http-port", "",
 		"--data-dir", filepath.Join(s.dir, "tables"), "--wal-file", filepath.Join(s.dir, "sider.wal"),
@@ -118,21 +148,42 @@ func (s *Server) Restart() {
 		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	}
 	if err := cmd.Start(); err != nil {
-		s.t.Fatalf("sidertest: start sider: %v", err)
+		return fmt.Errorf("start sider: %w", err)
 	}
-	s.cmd = cmd
-	deadline := time.Now().Add(10 * time.Second)
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	s.cmd, s.exited = cmd, exited
+
+	deadline := time.Now().Add(wait)
 	for {
-		c, err := net.DialTimeout("tcp", s.Addr, 200*time.Millisecond)
+		err := s.ping()
+		select {
+		case <-exited:
+			s.cmd = nil
+			return fmt.Errorf("sider exited while starting on %s", s.Addr)
+		default:
+		}
 		if err == nil {
-			_ = c.Close()
-			return
+			return nil
 		}
 		if time.Now().After(deadline) {
-			s.t.Fatalf("sidertest: sider did not listen on %s: %v", s.Addr, err)
+			s.stopLocked()
+			return fmt.Errorf("sider not ready on %s: %w", s.Addr, err)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func (s *Server) ping() error {
+	c, err := client.New(client.Options{Addr: s.Addr, Token: s.Token, PoolSize: 1,
+		DialTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second})
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return c.Ping(ctx)
 }
 
 // String never includes the token.

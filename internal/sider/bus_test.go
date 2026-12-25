@@ -148,12 +148,15 @@ func (p *slowProxy) close() {
 // tenants behind a 100 ms link). A batch is now one pipeline.
 func TestIntegrationCloseDoesNotWaitForBatch(t *testing.T) {
 	srv := sidertest.Start(t)
-	px := startSlowProxy(t, srv.Addr, 100*time.Millisecond)
+	px := startSlowProxy(t, srv.Addr, 0)
 	b, _ := newTestBus(t, px.Addr(), srv.Token)
 	ctx := context.Background()
-	if err := b.Ping(ctx); err != nil { // warm a connection through the proxy
+	// Warm a connection before slowing the link: AUTH plus PING over a 100 ms
+	// link would leave only 50 ms of the 250 ms command timeout to spare.
+	if err := b.Ping(ctx); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
+	px.setDelay(100 * time.Millisecond)
 	// The first change starts a batch of one; the other 60 queue behind it and
 	// form the next batch, which is in flight when Close starts.
 	b.Changed(ctx, changes.Change{Tenant: "first", AllSessions: true})
@@ -180,12 +183,13 @@ func TestIntegrationCloseDoesNotWaitForBatch(t *testing.T) {
 // A batch of many tenants costs one round trip in normal running too.
 func TestIntegrationBatchIsOneRoundTrip(t *testing.T) {
 	srv := sidertest.Start(t)
-	px := startSlowProxy(t, srv.Addr, 100*time.Millisecond)
+	px := startSlowProxy(t, srv.Addr, 0)
 	b, _ := newTestBus(t, px.Addr(), srv.Token)
 	ctx := context.Background()
-	if err := b.Ping(ctx); err != nil {
+	if err := b.Ping(ctx); err != nil { // warm a connection, then slow the link
 		t.Fatalf("Ping: %v", err)
 	}
+	px.setDelay(100 * time.Millisecond)
 	b.Changed(ctx, changes.Change{Tenant: "first", AllSessions: true})
 	time.Sleep(30 * time.Millisecond)
 	const n = 200

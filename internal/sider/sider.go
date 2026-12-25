@@ -53,6 +53,8 @@ const (
 	breakerMax     = 5 * time.Second
 	logEvery       = 30 * time.Second // state-change log lines, at most once per kind
 	flushFor       = 500 * time.Millisecond
+	// healthFor is how long Healthy stays false after a command failed.
+	healthFor = 5 * time.Second
 	// rateSlack keeps a rate-limit key alive a little past its window so a
 	// replica with a slightly late clock still finds it.
 	rateSlack = 5 * time.Second
@@ -78,9 +80,14 @@ type Bus struct {
 
 	queue     chan changes.Change
 	closing   chan struct{} // closed when Close starts
+	closeAt   time.Time     // when Close started; read only after <-closing
 	pubDone   chan struct{} // closed when the publisher has exited
 	closed    atomic.Bool
 	closeOnce sync.Once
+
+	born      time.Time     // monotonic base for lastFail
+	lastFail  atomic.Int64  // time.Since(born) of the last command failure; 0 = none
+	healthFor time.Duration // Healthy is false this long after a failure
 
 	brk    breaker
 	cmdLog *stateLog // reachability of commands
@@ -158,6 +165,7 @@ func New(opts Options) (*Bus, error) {
 		closing: make(chan struct{}),
 		pubDone: make(chan struct{}),
 		subs:    make(map[*TenantSub]struct{}),
+		born:    time.Now(), healthFor: healthFor,
 	}
 	b.cmdLog = &stateLog{every: logEvery, emit: b.logCmdState}
 	b.subLog = &stateLog{every: logEvery, emit: b.logSubState}
@@ -204,8 +212,8 @@ func (b *Bus) Changed(ctx context.Context, c changes.Change) {
 var _ changes.Sink = (*Bus)(nil)
 
 // publishLoop is the single publisher. It drains the queue, merges what is
-// pending per tenant, and publishes each tenant's change once. On Close it
-// flushes what is left for up to flushFor.
+// pending per tenant, and publishes each batch in one round trip. On Close it
+// flushes what is left until flushFor after Close started.
 func (b *Bus) publishLoop() {
 	defer close(b.pubDone)
 	for {
@@ -213,7 +221,7 @@ func (b *Bus) publishLoop() {
 		case c := <-b.queue:
 			b.publishBatch(c, time.Time{})
 		case <-b.closing:
-			deadline := time.Now().Add(flushFor)
+			deadline := b.closeAt.Add(flushFor)
 			for {
 				select {
 				case c := <-b.queue:
@@ -226,6 +234,9 @@ func (b *Bus) publishLoop() {
 	}
 }
 
+// publishBatch merges first with whatever else is queued (up to queueCap
+// changes) and publishes one change per tenant. deadline, when set, bounds
+// the flush on Close.
 func (b *Bus) publishBatch(first changes.Change, deadline time.Time) {
 	order := []string{first.Tenant}
 	pending := map[string]changes.Change{first.Tenant: first}
@@ -243,33 +254,64 @@ collect:
 			break collect
 		}
 	}
-	for _, t := range order {
-		b.publish(pending[t], deadline)
+	if deadline.IsZero() {
+		// Close may have started while this batch was collected: it then
+		// gets only what is left of the flush, like the rest of the queue.
+		select {
+		case <-b.closing:
+			deadline = b.closeAt.Add(flushFor)
+		default:
+		}
 	}
+	batch := make([]changes.Change, len(order))
+	for i, t := range order {
+		batch[i] = pending[t]
+	}
+	b.publish(batch, deadline)
 }
 
-// publish sends one change at most once: Publish is not repeatable in the
-// client (it is retried only if nothing was sent) and is never retried here.
-func (b *Bus) publish(c changes.Change, deadline time.Time) {
+// publish sends a batch (one change per tenant) as a single pipeline: one
+// round trip and one timeout however many tenants it holds, so a batch in
+// flight delays Close by at most one command timeout. Each change is sent at
+// most once: PUBLISH is not repeatable in the client (a pipeline holding one
+// is retried only if nothing was sent) and is never retried here. Every
+// change ends up counted once, as Published, Failed or Dropped.
+func (b *Bus) publish(batch []changes.Change, deadline time.Time) {
+	n := uint64(len(batch))
 	timeout := b.timeout
 	if !deadline.IsZero() {
 		timeout = min(timeout, time.Until(deadline))
 		if timeout <= 0 {
-			b.dropped.Add(1)
+			b.dropped.Add(n)
 			return
 		}
 	}
 	ok, probe := b.brk.begin()
 	if !ok {
-		b.dropped.Add(1)
+		b.dropped.Add(n)
 		return
 	}
+	p := b.cl.Pipeline()
+	res := make([]*client.Result[int64], len(batch))
+	for i, c := range batch {
+		res[i] = p.Publish(changes.Channel(c.Tenant), changes.Encode(c))
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	_, err := b.cl.Publish(ctx, changes.Channel(c.Tenant), changes.Encode(c))
+	err := p.Exec(ctx)
 	cancel()
-	b.report(err, probe)
-	if err == nil {
-		b.published.Add(1)
+	var sent uint64
+	for _, r := range res {
+		if _, e := r.Result(); e == nil {
+			sent++
+		}
+	}
+	lost := n - sent
+	b.published.Add(sent)
+	if err == nil && lost > 0 {
+		err = errors.New("sider: publish failed") // not expected: Exec reports any command error
+	}
+	if !b.reportN(err, probe, lost) {
+		b.dropped.Add(lost) // shutting down
 	}
 }
 
@@ -301,19 +343,26 @@ func (b *Bus) do(ctx context.Context, f func(context.Context) error) (ran bool, 
 
 // report feeds a command result to the breaker, the counters and the
 // state log.
-func (b *Bus) report(err error, probe bool) {
+func (b *Bus) report(err error, probe bool) { b.reportN(err, probe, 1) }
+
+// reportN is report for a pipeline in which n commands failed. It returns
+// false when the error was only the bus shutting down: that is not an outage
+// and is not counted as Failed.
+func (b *Bus) reportN(err error, probe bool, n uint64) bool {
 	if err == nil {
 		b.brk.success()
 		b.cmdLog.set(false, nil)
-		return
+		return true
 	}
 	if b.closed.Load() && errors.Is(err, client.ErrClosed) {
 		b.brk.abandon(probe) // shutting down: not an outage
-		return
+		return false
 	}
-	b.failed.Add(1)
+	b.failed.Add(n)
+	b.lastFail.Store(max(1, int64(time.Since(b.born))))
 	b.brk.failure(probe)
 	b.cmdLog.set(true, err)
+	return true
 }
 
 // Allow counts one request against key in a fixed window and reports whether
@@ -385,7 +434,7 @@ func (b *Bus) Ping(ctx context.Context) error {
 type Stats struct {
 	Published uint64 // change messages sent
 	Dropped   uint64 // changes dropped (queue full, breaker open, closed)
-	Failed    uint64 // Sider commands that returned an error
+	Failed    uint64 // Sider commands that returned an error (one per change for publishes)
 }
 
 // Stats returns a snapshot of the counters.
@@ -396,14 +445,18 @@ func (b *Bus) Stats() Stats {
 	return Stats{Published: b.published.Load(), Dropped: b.dropped.Load(), Failed: b.failed.Load()}
 }
 
-// Close flushes queued changes for a short while, then closes the client and
-// every subscription. It is idempotent and nil-safe.
+// Close flushes queued changes until flushFor (500 ms) after it started, then
+// closes the client and every subscription. A batch already on the wire when
+// Close starts is one pipeline bounded by the command timeout, so Close takes
+// at most about max(flushFor, timeout) plus closing the subscriptions. It is
+// idempotent and nil-safe.
 func (b *Bus) Close() error {
 	if b == nil {
 		return nil
 	}
 	b.closeOnce.Do(func() {
 		b.closed.Store(true)
+		b.closeAt = time.Now()
 		close(b.closing)
 		<-b.pubDone
 		for drained := false; !drained; {
@@ -433,7 +486,17 @@ func (b *Bus) Close() error {
 }
 
 // Healthy reports whether hints from this process are currently getting
-// through: false for a nil Bus, while the breaker is open, and for a short
-// while after a command failed. Live views treat !Healthy like a dropped
-// subscription and poll Postgres.
-func (b *Bus) Healthy() bool { return b != nil } // IMPLEMENT (review fix)
+// through. It is false for a nil or closed Bus, while the breaker is tripped
+// (from a failure until a command succeeds again, so an outage with no
+// traffic stays unhealthy), and for healthFor (5 s) after any command failed
+// or timed out, including a Publish. It is true otherwise, including before
+// any command has run. Live views treat !Healthy like a dropped subscription
+// and poll Postgres; a caller that wants it to recover without other traffic
+// should Ping while it is false (Ping bypasses the breaker).
+func (b *Bus) Healthy() bool {
+	if b == nil || b.closed.Load() || b.brk.tripped() {
+		return false
+	}
+	at := b.lastFail.Load()
+	return at == 0 || time.Since(b.born)-time.Duration(at) >= b.healthFor
+}

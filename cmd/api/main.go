@@ -20,6 +20,7 @@ import (
 
 	"github.com/AryaMajumder38/sutr-os/internal/agent"
 	"github.com/AryaMajumder38/sutr-os/internal/api"
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 	"github.com/AryaMajumder38/sutr-os/internal/codec"
 	"github.com/AryaMajumder38/sutr-os/internal/config"
 	"github.com/AryaMajumder38/sutr-os/internal/harness"
@@ -42,10 +43,11 @@ func main() {
 
 	// Optional Sider link (change hints + rate counters). nil when
 	// SUTR_SIDER_ADDR is unset or misconfigured: every handler then runs its
-	// pre-Sider Postgres path unchanged. Closed after the HTTP server drains.
+	// pre-Sider Postgres path unchanged. Deferred here, so it closes after
+	// apiServer.Close and the HTTP server shutdown below (defers are LIFO)
+	// and flushes the hints queued until then.
 	bus := openSider(cfg, "api")
 	if bus != nil {
-		store.Changes = bus
 		defer bus.Close()
 	}
 
@@ -104,18 +106,16 @@ func main() {
 		RateLLMPerMin:   cfg.RateLLMPerMin,
 		RateInboxPerMin: cfg.RateInboxPerMin,
 	})
-	// Runs before bus.Close (defers are LIFO): stops feeds and hub
-	// subscriptions, then the bus flushes queued hints.
-	defer apiServer.Close()
+	store.Changes = storeSink(bus, nil)
 
-	srv := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           apiServer.Routes(),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      70 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
+	// apiServer.Close ends the shared SSE feeds and hub subscriptions.
+	// http.Server.Shutdown does not cancel request contexts, so the server
+	// registers it as a shutdown hook: open streams return as soon as
+	// Shutdown starts, instead of holding it until its deadline. Streams
+	// opened after that take the old polling path. The deferred call is an
+	// idempotent backstop for the error exit, and runs before bus.Close.
+	defer apiServer.Close()
+	srv := newHTTPServer(cfg.HTTPAddr, apiServer.Routes(), func() { _ = apiServer.Close() })
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -153,6 +153,40 @@ func main() {
 			slog.Error("graceful shutdown failed", "err", err)
 		}
 	}
+}
+
+// newHTTPServer builds the API's HTTP server. onShutdown runs, in its own
+// goroutine, as soon as Shutdown is called, so long-lived streams it ends do
+// not keep Shutdown waiting for its deadline.
+func newHTTPServer(addr string, h http.Handler, onShutdown func()) *http.Server {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      70 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if onShutdown != nil {
+		srv.RegisterOnShutdown(onShutdown)
+	}
+	return srv
+}
+
+// storeSink returns the value for Store.Changes. Without a bus it is a nil
+// interface, never a typed nil, so the store's nil check skips publishing.
+// wrap, when set, may layer in-process invalidation over the bus; a nil
+// result from it falls back to the bus alone.
+func storeSink(bus *sider.Bus, wrap func(changes.Sink) changes.Sink) changes.Sink {
+	if bus == nil {
+		return nil
+	}
+	if wrap != nil {
+		if s := wrap(bus); s != nil {
+			return s
+		}
+	}
+	return bus
 }
 
 // openSider builds the optional Sider bus. It never connects synchronously

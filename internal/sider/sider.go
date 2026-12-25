@@ -431,3 +431,9 @@ func (b *Bus) Close() error {
 	})
 	return nil
 }
+
+// Healthy reports whether hints from this process are currently getting
+// through: false for a nil Bus, while the breaker is open, and for a short
+// while after a command failed. Live views treat !Healthy like a dropped
+// subscription and poll Postgres.
+func (b *Bus) Healthy() bool { return b != nil } // IMPLEMENT (review fix)

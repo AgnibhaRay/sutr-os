@@ -52,6 +52,9 @@ func (s *Server) buildLiveOrchestrationSnapshot(ctx context.Context, tenant stri
 
 // getLiveSnapshot returns a single JSON snapshot for initial hydration or fallback.
 func (s *Server) getLiveSnapshot(w http.ResponseWriter, r *http.Request) {
+	if s.live != nil && s.liveSnapshotCached(w, r) {
+		return
+	}
 	snap, err := s.buildLiveOrchestrationSnapshot(r.Context(), r.PathValue("tenant"))
 	if errors.Is(err, ledger.ErrNotFound) {
 		writeErr(w, 404, "unknown tenant")
@@ -66,6 +69,9 @@ func (s *Server) getLiveSnapshot(w http.ResponseWriter, r *http.Request) {
 
 // streamLiveOrchestration pushes deduplicated live orchestration snapshots over SSE.
 func (s *Server) streamLiveOrchestration(w http.ResponseWriter, r *http.Request) {
+	if s.live != nil && s.streamLiveShared(w, r) {
+		return
+	}
 	tenant := r.PathValue("tenant")
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
